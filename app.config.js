@@ -34,7 +34,7 @@ module.exports = {
   expo: {
     name: "jim",
     slug: "jim",
-    version: "1.1.1",
+    version: "1.1.2",
     orientation: "portrait",
     icon: "./assets/images/icon.png",
     scheme: "jim",
@@ -49,7 +49,7 @@ module.exports = {
       supportsTablet: false,
       bundleIdentifier: "com.jaredkrajewski.jim",
       appleTeamId: "UQ6CB8CM9T",
-      buildNumber: "13",
+      buildNumber: "15",
       // Declares that the app uses only standard iOS/HTTPS encryption (exempt).
       // This auto-answers the App Store encryption compliance question on upload.
       infoPlist: {
