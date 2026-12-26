@@ -667,17 +667,10 @@ export async function updateTemplate(
   );
 }
 
+/** Workouts logged from the template are kept: the foreign key just clears
+ *  their template_id. */
 export async function deleteTemplate(id: number): Promise<void> {
-  await writeTransaction(async (database) => {
-    // Delete finished sessions (and their sets via CASCADE) tied to this
-    // template so progress data doesn't show stale history. A workout still in
-    // progress is kept: the foreign key just clears its template_id.
-    await database.runAsync(
-      "DELETE FROM workout_sessions WHERE template_id = ? AND completed_at IS NOT NULL",
-      [id],
-    );
-    await database.runAsync("DELETE FROM workout_templates WHERE id = ?", [id]);
-  });
+  await write("DELETE FROM workout_templates WHERE id = ?", [id]);
 }
 
 /** Adds an exercise to a template at the top of the list (sort_order 0),
@@ -793,6 +786,55 @@ export async function createSession(
  *  duration never exceeds it. */
 export const MAX_WORKOUT_SECONDS = 2 * 60 * 60;
 
+/** Exercises a workout got from its template that were skipped: never marked
+ *  done, and still just the one set that was filled in at the start. Empty if
+ *  nothing was marked done, since then "not done" says nothing about whether an
+ *  exercise was skipped. */
+async function findSkippedExercises(
+  database: SQLite.SQLiteDatabase,
+  sessionId: number,
+): Promise<{ id: number; name: string }[]> {
+  const rows = await database.getAllAsync<{
+    id: number;
+    name: string;
+    reps: number;
+    weight: number;
+    default_reps: number;
+    default_weight: number;
+    default_unit: string;
+  }>(
+    `SELECT e.id, e.name, ss.reps, ss.weight,
+            te.default_reps, te.default_weight, te.default_unit
+     FROM session_sets ss
+     JOIN workout_sessions ws ON ws.id = ss.session_id
+     JOIN template_exercises te
+       ON te.template_id = ws.template_id AND te.exercise_id = ss.exercise_id
+     JOIN exercises e ON e.id = ss.exercise_id
+     WHERE ss.session_id = ?1
+       AND EXISTS (SELECT 1 FROM session_sets
+                   WHERE session_id = ?1 AND completed = 1)
+     GROUP BY ss.exercise_id
+     HAVING COUNT(*) = 1 AND MAX(ss.completed) = 0
+     ORDER BY ss.id ASC`,
+    [sessionId],
+  );
+  return rows
+    .filter(
+      (r) =>
+        r.reps === r.default_reps &&
+        r.weight === toLbs(r.default_weight ?? 0, r.default_unit),
+    )
+    .map(({ id, name }) => ({ id, name }));
+}
+
+/** The exercises completeSession will leave out. Queued behind any writes still
+ *  running, so an exercise that was only just marked done isn't included. */
+export function getSkippedExercises(
+  sessionId: number,
+): Promise<{ id: number; name: string }[]> {
+  return enqueue((database) => findSkippedExercises(database, sessionId));
+}
+
 export async function completeSession(id: number): Promise<void> {
   await writeTransaction(async (database) => {
     // Cap the end time at the max duration so a workout left running in the
@@ -809,6 +851,13 @@ export async function completeSession(id: number): Promise<void> {
       template_id: number | null;
     }>("SELECT template_id FROM workout_sessions WHERE id = ?", [id]);
     if (!session?.template_id) return;
+    // A skipped exercise's prefilled set would count as work that wasn't done
+    for (const skipped of await findSkippedExercises(database, id)) {
+      await database.runAsync(
+        "DELETE FROM session_sets WHERE session_id = ? AND exercise_id = ?",
+        [id, skipped.id],
+      );
+    }
     await syncTemplateWeightsFromSession(database, id, session.template_id);
     await syncTemplateOrderFromSession(database, id, session.template_id);
   });
@@ -823,6 +872,20 @@ async function syncTemplateWeightsFromSession(
   sessionId: number,
   templateId: number,
 ): Promise<void> {
+  const firstWeights = await getFirstWeights(database, sessionId);
+  for (const [exerciseId, weight] of firstWeights) {
+    await database.runAsync(
+      "UPDATE template_exercises SET default_weight = ?, default_unit = 'lbs' WHERE template_id = ? AND exercise_id = ?",
+      [weight, templateId, exerciseId],
+    );
+  }
+}
+
+/** Each exercise's first-set weight in a session, in lbs. */
+async function getFirstWeights(
+  database: SQLite.SQLiteDatabase,
+  sessionId: number,
+): Promise<Map<number, number>> {
   const sets = await database.getAllAsync<{
     exercise_id: number;
     weight: number;
@@ -836,12 +899,7 @@ async function syncTemplateWeightsFromSession(
   for (const { exercise_id, weight } of sets) {
     if (!firstWeights.has(exercise_id)) firstWeights.set(exercise_id, weight);
   }
-  for (const [exerciseId, weight] of firstWeights) {
-    await database.runAsync(
-      "UPDATE template_exercises SET default_weight = ?, default_unit = 'lbs' WHERE template_id = ? AND exercise_id = ?",
-      [weight, templateId, exerciseId],
-    );
-  }
+  return firstWeights;
 }
 
 /** Reorders the originating template to match the order exercises were
@@ -966,6 +1024,69 @@ export async function deleteSet(id: number): Promise<void> {
   await write("DELETE FROM session_sets WHERE id = ?", [id]);
 }
 
+export type SessionEdits = {
+  updated: { id: number; reps: number; weight: number }[];
+  added: { exerciseId: number; reps: number; weight: number }[];
+  deletedIds: number[];
+};
+
+/** Corrects a finished session, all or nothing. Weights are in lbs. */
+export async function editFinishedSession(
+  sessionId: number,
+  { updated, added, deletedIds }: SessionEdits,
+): Promise<void> {
+  await writeTransaction(async (database) => {
+    const before = await getFirstWeights(database, sessionId);
+    for (const { id, reps, weight } of updated) {
+      await database.runAsync(
+        "UPDATE session_sets SET reps = ?, weight = ? WHERE id = ? AND session_id = ?",
+        [reps, weight, id, sessionId],
+      );
+    }
+    for (const { exerciseId, reps, weight } of added) {
+      await database.runAsync(INSERT_SET_SQL, [
+        sessionId,
+        exerciseId,
+        reps,
+        weight,
+      ]);
+    }
+    for (const id of deletedIds) {
+      await database.runAsync(
+        "DELETE FROM session_sets WHERE id = ? AND session_id = ?",
+        [id, sessionId],
+      );
+    }
+
+    // Finishing a workout copies its first-set weights to its template, so a
+    // typo is there too. Fix it there as well, but only where the template
+    // still has this workout's weight: not after a newer workout, or if the
+    // user has changed the template since.
+    const latest = await database.getFirstAsync<{
+      id: number;
+      template_id: number;
+    }>(
+      `SELECT id, template_id FROM workout_sessions
+       WHERE template_id = (SELECT template_id FROM workout_sessions WHERE id = ?)
+         AND completed_at IS NOT NULL
+       ORDER BY completed_at DESC, id DESC LIMIT 1`,
+      [sessionId],
+    );
+    if (latest?.id !== sessionId) return;
+    const after = await getFirstWeights(database, sessionId);
+    for (const [exerciseId, weight] of after) {
+      const old = before.get(exerciseId);
+      if (old === undefined || old === weight) continue;
+      await database.runAsync(
+        `UPDATE template_exercises SET default_weight = ?
+         WHERE template_id = ? AND exercise_id = ?
+           AND default_unit = 'lbs' AND default_weight = ?`,
+        [weight, latest.template_id, exerciseId, old],
+      );
+    }
+  });
+}
+
 /** Marks all sets for an exercise within a session as done/not-done. Used to
  *  persist the "Done" toggle so it survives app restarts, and to record when
  *  it was marked done (drives the template order on finish). */
@@ -1001,7 +1122,10 @@ export async function getExerciseProgress(
   );
 }
 
-export async function getRecentSessions(limit = 10): Promise<WorkoutSession[]> {
+/** Finished workouts, newest first. All of them unless `limit` is given. */
+export async function getRecentSessions(
+  limit = -1,
+): Promise<WorkoutSession[]> {
   const database = await getDatabase();
   return database.getAllAsync<WorkoutSession>(
     "SELECT * FROM workout_sessions WHERE completed_at IS NOT NULL ORDER BY date DESC, started_at DESC LIMIT ?",

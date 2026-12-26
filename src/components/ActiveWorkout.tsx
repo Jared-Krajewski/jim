@@ -20,6 +20,7 @@ import {
   getExercises,
   getSession,
   getSessionSets,
+  getSkippedExercises,
   getTemplate,
   getTemplateExercises,
   parseExerciseOrder,
@@ -776,11 +777,23 @@ export default function ActiveWorkoutScreen({
 
   // ── Finish ──────────────────────────────────────────────────────────────────
 
-  function handleFinish() {
-    const total = groups.reduce((acc, g) => acc + g.sets.length, 0);
+  async function handleFinish() {
+    if (!sessionId) return;
+    const skipped = await getSkippedExercises(sessionId).catch((e) => {
+      console.error(e);
+      return [];
+    });
+    const logged = groups.filter(
+      (g) => !skipped.some((s) => s.id === g.exercise.id),
+    );
+    const total = logged.reduce((acc, g) => acc + g.sets.length, 0);
+    let message = `You logged ${total} set${total !== 1 ? "s" : ""} across ${logged.length} exercise${logged.length !== 1 ? "s" : ""}.`;
+    if (skipped.length > 0) {
+      message += `\n\nNot marked done, so left out: ${skipped.map((s) => s.name).join(", ")}.`;
+    }
     Alert.alert(
       "Finish Workout?",
-      `You logged ${total} set${total !== 1 ? "s" : ""} across ${groups.length} exercise${groups.length !== 1 ? "s" : ""}.`,
+      message,
       [
         { text: "Keep Going", style: "cancel" },
         {
@@ -1011,7 +1024,7 @@ export default function ActiveWorkoutScreen({
           <WorkoutTimer theme={theme} />
         </View>
         <TouchableOpacity
-          style={[styles.addExBtn, { borderColor: Colors.accent }]}
+          style={[styles.addExBtn, { borderColor: theme.tint }]}
           onPress={openPicker}
           disabled={startedAtMs === null}
         >
@@ -1171,7 +1184,7 @@ export default function ActiveWorkoutScreen({
               <TouchableOpacity
                 style={[
                   styles.createExBtn,
-                  { borderColor: Colors.accent, marginHorizontal: 12 },
+                  { borderColor: theme.tint, marginHorizontal: 12 },
                 ]}
                 onPress={() => {
                   setNewExName("");
@@ -1223,7 +1236,7 @@ export default function ActiveWorkoutScreen({
                     <Ionicons
                       name="add-circle"
                       size={22}
-                      color={Colors.accent}
+                      color={theme.tint}
                     />
                   </TouchableOpacity>
                 )}
@@ -1483,7 +1496,7 @@ function ExerciseGroupCard({
           <Ionicons
             name="reorder-three"
             size={24}
-            color={isDragging ? Colors.accent : theme.textMuted}
+            color={isDragging ? theme.tint : theme.textMuted}
           />
         </TouchableOpacity>
         <View style={{ flex: 1 }}>

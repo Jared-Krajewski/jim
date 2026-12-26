@@ -217,7 +217,7 @@ function CloudBackupSection({ theme }: { theme: (typeof Colors)["light"] }) {
               {lastBackup}
             </Text>
           </View>
-          {busy === "backup" && <ActivityIndicator color={Colors.accent} />}
+          {busy === "backup" && <ActivityIndicator color={theme.tint} />}
         </TouchableOpacity>
 
         <TouchableOpacity
@@ -242,7 +242,7 @@ function CloudBackupSection({ theme }: { theme: (typeof Colors)["light"] }) {
               Go back to an earlier backup (replaces current data)
             </Text>
           </View>
-          {busy === "restore" && <ActivityIndicator color={Colors.accent} />}
+          {busy === "restore" && <ActivityIndicator color={theme.tint} />}
         </TouchableOpacity>
       </View>
     </>
@@ -485,7 +485,7 @@ export default function SettingsScreen() {
                   </Text>
                 </View>
                 {busy ? (
-                  <ActivityIndicator color={Colors.accent} />
+                  <ActivityIndicator color={theme.tint} />
                 ) : (
                   <Ionicons
                     name="chevron-forward"
@@ -538,7 +538,7 @@ export default function SettingsScreen() {
               }}
               activeOpacity={0.7}
             >
-              <Text style={[styles.privacyTitleLink, { color: Colors.accent }]}>
+              <Text style={[styles.privacyTitleLink, { color: theme.tint }]}>
                 Privacy Policy
               </Text>
             </TouchableOpacity>

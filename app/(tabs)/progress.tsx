@@ -604,11 +604,11 @@ export default function ProgressScreen() {
                   data={durationChartData}
                   width={chartWidth - 32}
                   height={160}
-                  color={Colors.accent}
+                  color={theme.tint}
                   thickness={2}
-                  dataPointsColor={Colors.accent}
+                  dataPointsColor={theme.tint}
                   dataPointsRadius={3}
-                  startFillColor={Colors.accent}
+                  startFillColor={theme.tint}
                   startOpacity={0.25}
                   endOpacity={0.02}
                   areaChart
@@ -629,8 +629,8 @@ export default function ProgressScreen() {
                   noOfSections={4}
                   showDataPointOnFocus
                   showStripOnFocus
-                  stripColor={Colors.accent + "44"}
-                  focusedDataPointColor={Colors.accent}
+                  stripColor={theme.tint + "44"}
+                  focusedDataPointColor={theme.tint}
                   adjustToWidth={durationChartLayout.adjustToWidth}
                   spacing={durationChartLayout.spacing}
                   scrollToEnd={durationChartLayout.scrollToEnd}

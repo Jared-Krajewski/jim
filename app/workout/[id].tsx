@@ -548,7 +548,7 @@ export default function EditTemplateScreen() {
                           <Ionicons
                             name="reorder-three"
                             size={22}
-                            color={isDragging ? Colors.accent : theme.textMuted}
+                            color={isDragging ? theme.tint : theme.textMuted}
                           />
                         </TouchableOpacity>
                         <View style={styles.exInfo}>
@@ -951,7 +951,7 @@ export default function EditTemplateScreen() {
               <TouchableOpacity
                 style={[
                   styles.createExBtn,
-                  { borderColor: Colors.accent, marginHorizontal: 12 },
+                  { borderColor: theme.tint, marginHorizontal: 12 },
                 ]}
                 onPress={() => {
                   setNewExName("");

@@ -15,7 +15,7 @@ export default function NotFoundScreen() {
           This screen doesn&apos;t exist.
         </Text>
         <Link href="/" style={styles.link}>
-          <Text style={[styles.linkText, { color: Colors.accent }]}>
+          <Text style={[styles.linkText, { color: theme.tint }]}>
             Go to home screen
           </Text>
         </Link>

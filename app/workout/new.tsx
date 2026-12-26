@@ -32,7 +32,7 @@ export default function NewTemplateScreen() {
         backgroundColor: theme.background,
       }}
     >
-      <ActivityIndicator color={Colors.accent} />
+      <ActivityIndicator color={theme.tint} />
     </View>
   );
 }

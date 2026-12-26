@@ -3,15 +3,17 @@ import Colors from "@/constants/Colors";
 import MuscleHeatmap from "@/src/components/MuscleHeatmap";
 import {
   MuscleGroupVolume,
+  SessionEdits,
   SessionSet,
   WorkoutSession,
   createTemplateFromSession,
   deleteSession,
+  editFinishedSession,
   getSession,
   getSessionMuscleGroupVolumes,
   getSessionSets,
 } from "@/src/db/database";
-import { LBS_PER_KG } from "@/src/units";
+import { LBS_PER_KG, parseDecimal, toLbs } from "@/src/units";
 import { useUnit } from "@/src/UnitContext";
 import { Ionicons } from "@expo/vector-icons";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
@@ -23,6 +25,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from "react-native";
@@ -76,6 +79,47 @@ function formatElapsed(
   return `${s}s`;
 }
 
+async function loadSession(sessionId: number) {
+  const [session, sets, muscleVolumes] = await Promise.all([
+    getSession(sessionId),
+    getSessionSets(sessionId),
+    getSessionMuscleGroupVolumes(sessionId),
+  ]);
+  return { session, groups: groupSets(sets), muscleVolumes };
+}
+
+// ── Editing ───────────────────────────────────────────────────────────────────
+
+/** A set being edited. `id` is null for one that isn't saved yet. */
+type DraftSet = {
+  key: string;
+  id: number | null;
+  exerciseId: number;
+  /** The set's values before editing, with the weight in lbs. */
+  reps: number;
+  weight: number;
+  /** What's in the text fields, and what the weight field started as. */
+  repsText: string;
+  weightText: string;
+  startWeightText: string;
+};
+
+let newDrafts = 0;
+/** A React key for a set that has no id yet. */
+const newDraftKey = () => `new-${++newDrafts}`;
+
+/** The values to save. An untouched weight keeps its exact stored value, since
+ *  the text is rounded in kg. */
+function readDraft(d: DraftSet, unit: string) {
+  return {
+    reps: parseInt(d.repsText, 10) || 0,
+    weight:
+      d.weightText === d.startWeightText
+        ? d.weight
+        : toLbs(parseDecimal(d.weightText), unit),
+  };
+}
+
 export default function SessionDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const colorScheme = useColorScheme();
@@ -97,18 +141,19 @@ export default function SessionDetailScreen() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [creatingTemplate, setCreatingTemplate] = useState(false);
 
+  // Null when not editing
+  const [drafts, setDrafts] = useState<DraftSet[] | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  function showSession(loaded: Awaited<ReturnType<typeof loadSession>>) {
+    setSession(loaded.session);
+    setGroups(loaded.groups);
+    setMuscleVolumes(loaded.muscleVolumes);
+  }
+
   useEffect(() => {
-    const sessionId = Number(id);
-    Promise.all([
-      getSession(sessionId),
-      getSessionSets(sessionId),
-      getSessionMuscleGroupVolumes(sessionId),
-    ])
-      .then(([sess, sets, mvols]) => {
-        setSession(sess);
-        setGroups(groupSets(sets));
-        setMuscleVolumes(mvols);
-      })
+    loadSession(Number(id))
+      .then(showSession)
       .catch(console.error)
       .finally(() => setLoadedId(id));
   }, [id]);
@@ -141,6 +186,105 @@ export default function SessionDetailScreen() {
         },
       ],
     );
+  }
+
+  function toDraft(
+    set: Pick<SessionSet, "exercise_id" | "reps" | "weight">,
+    id: number | null,
+    key: string,
+  ): DraftSet {
+    const weightText = set.weight > 0 ? String(toDisplay(set.weight)) : "";
+    return {
+      key,
+      id,
+      exerciseId: set.exercise_id,
+      reps: set.reps,
+      weight: set.weight,
+      repsText: set.reps > 0 ? String(set.reps) : "",
+      weightText,
+      startWeightText: weightText,
+    };
+  }
+
+  function startEditing() {
+    setMenuOpen(false);
+    setDrafts(
+      groups.flatMap((g) => g.sets.map((s) => toDraft(s, s.id, String(s.id)))),
+    );
+  }
+
+  function changeDraft(key: string, changes: Partial<DraftSet>) {
+    setDrafts(
+      (prev) =>
+        prev?.map((d) => (d.key === key ? { ...d, ...changes } : d)) ?? null,
+    );
+  }
+
+  function addDraft(exerciseId: number) {
+    // Starts as a copy of the exercise's last set
+    const last = drafts?.findLast((d) => d.exerciseId === exerciseId);
+    const values = last ? readDraft(last, unit) : { reps: 10, weight: 0 };
+    const draft = toDraft(
+      { exercise_id: exerciseId, ...values },
+      null,
+      newDraftKey(),
+    );
+    setDrafts((prev) => [...(prev ?? []), draft]);
+  }
+
+  function getEdits(): SessionEdits {
+    const sets = (drafts ?? []).map((d) => ({ ...d, now: readDraft(d, unit) }));
+    const keptIds = new Set(sets.map((d) => d.id));
+    return {
+      updated: sets.flatMap((d) =>
+        d.id !== null && (d.now.reps !== d.reps || d.now.weight !== d.weight)
+          ? [{ id: d.id, ...d.now }]
+          : [],
+      ),
+      added: sets.flatMap((d) =>
+        d.id === null ? [{ exerciseId: d.exerciseId, ...d.now }] : [],
+      ),
+      deletedIds: groups
+        .flatMap((g) => g.sets)
+        .filter((s) => !keptIds.has(s.id))
+        .map((s) => s.id),
+    };
+  }
+
+  function hasEdits(): boolean {
+    const { updated, added, deletedIds } = getEdits();
+    return updated.length + added.length + deletedIds.length > 0;
+  }
+
+  function cancelEditing() {
+    if (!hasEdits()) {
+      setDrafts(null);
+      return;
+    }
+    Alert.alert("Discard changes?", undefined, [
+      { text: "Keep Editing", style: "cancel" },
+      {
+        text: "Discard",
+        style: "destructive",
+        onPress: () => setDrafts(null),
+      },
+    ]);
+  }
+
+  async function saveEdits() {
+    setSaving(true);
+    try {
+      if (hasEdits()) {
+        await editFinishedSession(sessionId, getEdits());
+        showSession(await loadSession(sessionId));
+      }
+      setDrafts(null);
+    } catch (e) {
+      console.error(e);
+      Alert.alert("Error", "Could not save your changes. Please try again.");
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function handleCreateTemplate() {
@@ -219,6 +363,70 @@ export default function SessionDetailScreen() {
     );
   }
 
+  if (drafts) {
+    return (
+      <>
+        <Stack.Screen
+          options={{
+            title: "Edit Session",
+            // Swiping back would drop the changes without asking
+            gestureEnabled: false,
+            headerLeft: () => (
+              <TouchableOpacity
+                onPress={cancelEditing}
+                disabled={saving}
+                style={styles.headerTextBtn}
+              >
+                <Text style={{ fontSize: 16, color: theme.text }}>Cancel</Text>
+              </TouchableOpacity>
+            ),
+            headerRight: () => (
+              <TouchableOpacity
+                onPress={saveEdits}
+                disabled={saving}
+                style={styles.headerTextBtn}
+              >
+                <Text
+                  style={{ fontSize: 16, fontWeight: "700", color: theme.text }}
+                >
+                  Save
+                </Text>
+              </TouchableOpacity>
+            ),
+          }}
+        />
+        <ScrollView
+          style={styles.container}
+          contentContainerStyle={styles.content}
+          automaticallyAdjustKeyboardInsets
+          keyboardDismissMode="interactive"
+          keyboardShouldPersistTaps="handled"
+        >
+          <Text style={[styles.date, { color: theme.textSecondary }]}>
+            {formatDate(session.date)}
+          </Text>
+          <Text style={[styles.name, { color: theme.text }]}>
+            {session.name}
+          </Text>
+          {groups.map((group) => (
+            <EditGroupCard
+              key={group.exerciseId}
+              group={group}
+              drafts={drafts.filter((d) => d.exerciseId === group.exerciseId)}
+              unit={unit}
+              theme={theme}
+              onChange={changeDraft}
+              onDelete={(key) =>
+                setDrafts(drafts.filter((d) => d.key !== key))
+              }
+              onAdd={() => addDraft(group.exerciseId)}
+            />
+          ))}
+        </ScrollView>
+      </>
+    );
+  }
+
   const totalSets = groups.reduce((acc, g) => acc + g.sets.length, 0);
   // Sum in stored lbs, then convert once — matches the Progress tab's totals.
   const totalVolume = Math.round(
@@ -234,6 +442,7 @@ export default function SessionDetailScreen() {
       <Stack.Screen
         options={{
           title: "Session Details",
+          gestureEnabled: true,
           headerLeft: () => backBtn,
           headerRight: () => menuBtn,
         }}
@@ -257,6 +466,23 @@ export default function SessionDetailScreen() {
               { backgroundColor: theme.card, borderColor: theme.border },
             ]}
           >
+            <TouchableOpacity style={styles.menuItem} onPress={startEditing}>
+              <Ionicons
+                name="create-outline"
+                size={18}
+                color={theme.text}
+                style={{ marginRight: 10 }}
+              />
+              <Text style={[styles.menuItemText, { color: theme.text }]}>
+                Edit Session
+              </Text>
+            </TouchableOpacity>
+            <View
+              style={{
+                height: StyleSheet.hairlineWidth,
+                backgroundColor: theme.border,
+              }}
+            />
             <TouchableOpacity
               style={styles.menuItem}
               onPress={handleCreateTemplate}
@@ -343,13 +569,13 @@ export default function SessionDetailScreen() {
           <View
             style={[
               styles.summaryPill,
-              { backgroundColor: Colors.teal + "22" },
+              { backgroundColor: Colors.accent + "22" },
             ]}
           >
-            <Text style={[styles.summaryValue, { color: Colors.teal }]}>
+            <Text style={[styles.summaryValue, { color: theme.badgeText }]}>
               {totalSets}
             </Text>
-            <Text style={[styles.summaryLabel, { color: Colors.teal }]}>
+            <Text style={[styles.summaryLabel, { color: theme.badgeText }]}>
               sets
             </Text>
           </View>
@@ -454,7 +680,7 @@ export default function SessionDetailScreen() {
                       {
                         backgroundColor:
                           s.weight === maxWeight && maxWeight > 0
-                            ? Colors.teal + "22"
+                            ? Colors.accent + "22"
                             : theme.background,
                       },
                     ]}
@@ -465,7 +691,7 @@ export default function SessionDetailScreen() {
                         {
                           color:
                             s.weight === maxWeight && maxWeight > 0
-                              ? Colors.teal
+                              ? theme.badgeText
                               : theme.textMuted,
                         },
                       ]}
@@ -493,12 +719,12 @@ export default function SessionDetailScreen() {
                   <View
                     style={[
                       styles.prPill,
-                      { backgroundColor: Colors.teal + "15" },
+                      { backgroundColor: Colors.accent + "22" },
                     ]}
                   >
                     <Text
                       style={{
-                        color: Colors.teal,
+                        color: theme.badgeText,
                         fontSize: 12,
                         fontWeight: "600",
                       }}
@@ -513,6 +739,124 @@ export default function SessionDetailScreen() {
         })}
       </ScrollView>
     </>
+  );
+}
+
+type EditGroupCardProps = {
+  group: ExerciseGroup;
+  drafts: DraftSet[];
+  unit: string;
+  theme: (typeof Colors)["light"];
+  onChange: (key: string, changes: Partial<DraftSet>) => void;
+  onDelete: (key: string) => void;
+  onAdd: () => void;
+};
+
+function EditGroupCard({
+  group,
+  drafts,
+  unit,
+  theme,
+  onChange,
+  onDelete,
+  onAdd,
+}: EditGroupCardProps) {
+  const styles = makeStyles(theme);
+  const inputStyle = [
+    styles.setInput,
+    {
+      backgroundColor: theme.inputBg,
+      borderColor: theme.border,
+      color: theme.text,
+    },
+  ];
+  const headerStyle = [styles.colHeader, { color: theme.textMuted }];
+
+  return (
+    <View
+      style={[
+        styles.groupCard,
+        { backgroundColor: theme.card, borderColor: theme.border },
+      ]}
+    >
+      <View style={styles.groupHeader}>
+        <Text style={[styles.groupName, { color: theme.text }]}>
+          {group.exerciseName}
+        </Text>
+        <Text style={[styles.groupMuscle, { color: theme.textSecondary }]}>
+          {group.muscleGroup}
+        </Text>
+      </View>
+
+      <View style={styles.colHeaders}>
+        <Text style={[headerStyle, { width: 36 }]}>SET</Text>
+        <Text style={[headerStyle, styles.centered]}>REPS</Text>
+        <Text style={[headerStyle, styles.centered]}>{unit.toUpperCase()}</Text>
+        <View style={{ width: 32 }} />
+      </View>
+
+      {drafts.map((d, i) => (
+        <View
+          key={d.key}
+          style={[styles.setRow, { borderBottomColor: theme.border }]}
+        >
+          <View
+            style={[styles.setNumBadge, { backgroundColor: theme.background }]}
+          >
+            <Text style={[styles.setNum, { color: theme.textMuted }]}>
+              {i + 1}
+            </Text>
+          </View>
+          <TextInput
+            style={inputStyle}
+            value={d.repsText}
+            onChangeText={(repsText) => onChange(d.key, { repsText })}
+            keyboardType="number-pad"
+            placeholder="0"
+            placeholderTextColor={theme.textMuted}
+            selectTextOnFocus
+            accessibilityLabel={`${group.exerciseName}, set ${i + 1}, reps`}
+          />
+          <TextInput
+            style={inputStyle}
+            value={d.weightText}
+            onChangeText={(weightText) => onChange(d.key, { weightText })}
+            keyboardType="decimal-pad"
+            placeholder="0"
+            placeholderTextColor={theme.textMuted}
+            selectTextOnFocus
+            accessibilityLabel={`${group.exerciseName}, set ${i + 1}, weight in ${unit}`}
+          />
+          <TouchableOpacity
+            style={{ width: 32, alignItems: "center" }}
+            onPress={() => onDelete(d.key)}
+            accessibilityLabel={`Delete ${group.exerciseName}, set ${i + 1}`}
+          >
+            <Ionicons
+              name="remove-circle-outline"
+              size={22}
+              color={Colors.danger}
+            />
+          </TouchableOpacity>
+        </View>
+      ))}
+
+      <TouchableOpacity
+        style={[styles.addSetBtn, { borderColor: theme.border }]}
+        onPress={onAdd}
+      >
+        <Ionicons name="add" size={16} color={theme.textSecondary} />
+        <Text
+          style={{
+            fontSize: 14,
+            fontWeight: "500",
+            color: theme.textSecondary,
+          }}
+        >
+          Add Set
+        </Text>
+      </TouchableOpacity>
+    </View>
   );
 }
 
@@ -570,6 +914,29 @@ function makeStyles(theme: (typeof Colors)["light"]) {
     },
     setNum: { fontSize: 13, fontWeight: "700" },
     setCell: { flex: 1, fontSize: 14 },
+    // Editing
+    headerTextBtn: { paddingHorizontal: 8, paddingVertical: 4 },
+    centered: { flex: 1, textAlign: "center" },
+    setInput: {
+      flex: 1,
+      height: 44,
+      borderRadius: 8,
+      borderWidth: 1,
+      textAlign: "center",
+      fontSize: 16,
+      fontWeight: "600",
+    },
+    addSetBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 6,
+      paddingVertical: 10,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderStyle: "dashed",
+      marginTop: 12,
+    },
     prRow: { flexDirection: "row", marginTop: 10 },
     prPill: { paddingHorizontal: 12, paddingVertical: 5, borderRadius: 8 },
     // Dropdown menu

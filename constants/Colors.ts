@@ -3,7 +3,6 @@ const badgeAccent = "#e8d8c9";
 const success = "#22C55E";
 const danger = "#EF4444";
 const warning = "#F59E0B";
-const teal = "#e8d8c9";
 
 const Colors = {
   accent,
@@ -11,7 +10,6 @@ const Colors = {
   success,
   danger,
   warning,
-  teal,
   light: {
     text: "#1A1A1A",
     textSecondary: "#666666",
@@ -33,7 +31,7 @@ const Colors = {
     background: "#0F0F0F",
     card: "#1C1C1E",
     border: "#2C2C2E",
-    tint: accent,
+    tint: "#698072",
     tabIconDefault: "#e8d8c9",
     tabIconSelected: "#698072",
     inputBg: "#2C2C2E",

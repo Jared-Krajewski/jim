@@ -36,6 +36,7 @@ function formatDate(dateStr: string) {
     weekday: "short",
     month: "short",
     day: "numeric",
+    year: y === new Date().getFullYear() ? undefined : "numeric",
   });
 }
 
@@ -144,7 +145,7 @@ export default function WorkoutsScreen() {
 
   const load = useCallback(() => {
     getTemplates().then(setTemplates).catch(console.error);
-    getRecentSessions(30).then(setSessions).catch(console.error);
+    getRecentSessions().then(setSessions).catch(console.error);
     // A backup can be restored while this screen is showing
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [restoreCount]);
@@ -154,7 +155,7 @@ export default function WorkoutsScreen() {
   function confirmDeleteTemplate(t: WorkoutTemplate) {
     Alert.alert(
       "Delete Template",
-      `Delete "${t.name}"? Finished workouts logged from it are deleted too. This cannot be undone.`,
+      `Delete "${t.name}"? Workouts you logged from it stay in your history. This cannot be undone.`,
       [
         { text: "Cancel", style: "cancel" },
         {
