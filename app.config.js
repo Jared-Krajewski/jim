@@ -49,7 +49,7 @@ module.exports = {
       supportsTablet: false,
       bundleIdentifier: "com.jaredkrajewski.jim",
       appleTeamId: "UQ6CB8CM9T",
-      buildNumber: "15",
+      buildNumber: "16",
       // Declares that the app uses only standard iOS/HTTPS encryption (exempt).
       // This auto-answers the App Store encryption compliance question on upload.
       infoPlist: {
@@ -70,6 +70,7 @@ module.exports = {
       "expo-sqlite",
       "@bacons/apple-targets",
       "./plugins/withLiveTimerModule",
+      "./plugins/withCloudBackup",
       "./plugins/withSceneLifecycle",
       [
         "expo-notifications",

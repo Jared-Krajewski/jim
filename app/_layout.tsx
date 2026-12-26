@@ -8,6 +8,7 @@ import { AppState } from "react-native";
 import "react-native-reanimated";
 
 import { useColorScheme } from "@/components/useColorScheme";
+import { BackupProvider } from "@/src/BackupContext";
 import { getDatabase } from "@/src/db/database";
 import { AppThemeProvider } from "@/src/ThemeContext";
 import { TimerProvider } from "@/src/TimerContext";
@@ -71,34 +72,36 @@ function RootLayoutNav() {
 
   return (
     <WorkoutProvider>
-      <TimerProvider>
-        <ThemeProvider
-          value={colorScheme === "dark" ? DarkTheme : DefaultTheme}
-        >
-          <Stack>
-            <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-            <Stack.Screen
-              name="workout/new"
-              options={{ title: "New Template", headerBackTitle: "Back", presentation: "modal" }}
-            />
-            <Stack.Screen
-              name="workout/[id]"
-              options={{ title: "Edit Template", headerBackTitle: "Back" }}
-            />
-            <Stack.Screen name="log/[id]" options={{ headerShown: false }} />
-            <Stack.Screen name="log/adhoc" options={{ headerShown: false }} />
-            <Stack.Screen
-              name="session/[id]"
-              options={{ title: "Session Details", headerBackTitle: "Back" }}
-            />
-            <Stack.Screen
-              name="settings"
-              options={{ presentation: "modal", headerShown: false }}
-            />
-            <Stack.Screen name="+not-found" />
-          </Stack>
-        </ThemeProvider>
-      </TimerProvider>
+      <BackupProvider>
+        <TimerProvider>
+          <ThemeProvider
+            value={colorScheme === "dark" ? DarkTheme : DefaultTheme}
+          >
+            <Stack>
+              <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+              <Stack.Screen
+                name="workout/new"
+                options={{ title: "New Template", headerBackTitle: "Back", presentation: "modal" }}
+              />
+              <Stack.Screen
+                name="workout/[id]"
+                options={{ title: "Edit Template", headerBackTitle: "Back" }}
+              />
+              <Stack.Screen name="log/[id]" options={{ headerShown: false }} />
+              <Stack.Screen name="log/adhoc" options={{ headerShown: false }} />
+              <Stack.Screen
+                name="session/[id]"
+                options={{ title: "Session Details", headerBackTitle: "Back" }}
+              />
+              <Stack.Screen
+                name="settings"
+                options={{ presentation: "modal", headerShown: false }}
+              />
+              <Stack.Screen name="+not-found" />
+            </Stack>
+          </ThemeProvider>
+        </TimerProvider>
+      </BackupProvider>
     </WorkoutProvider>
   );
 }

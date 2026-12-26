@@ -1,6 +1,7 @@
 import { useColorScheme } from "@/components/useColorScheme";
 import Colors from "@/constants/Colors";
 import { MUSCLE_GROUPS } from "@/constants/MuscleGroups";
+import { useBackup } from "@/src/BackupContext";
 import MuscleHeatmap from "@/src/components/MuscleHeatmap";
 import {
   Exercise,
@@ -48,6 +49,7 @@ export default function ProgressScreen() {
   const theme = Colors[colorScheme ?? "light"];
   const styles = makeStyles(theme);
   const { unit } = useUnit();
+  const { restoreCount } = useBackup();
 
   // All session weights are stored as lbs. Convert for display.
   const toDisplay = (lbs: number) =>
@@ -96,7 +98,9 @@ export default function ProgressScreen() {
       getSessionDurations()
         .then(setSessionDurations)
         .catch(() => {});
-    }, []),
+      // A backup can be restored while this screen is showing
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [restoreCount]),
   );
 
   // Reload on focus and whenever the selection changes. `stale` drops a slower
@@ -121,7 +125,14 @@ export default function ProgressScreen() {
       return () => {
         stale = true;
       };
-    }, [trackMode, selectedMuscleGroup, selectedExerciseId, setProgress]),
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [
+      trackMode,
+      selectedMuscleGroup,
+      selectedExerciseId,
+      setProgress,
+      restoreCount,
+    ]),
   );
 
   function selectExercise(ex: Exercise) {

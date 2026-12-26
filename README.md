@@ -9,6 +9,33 @@ fitness tracker
 <img height="568" alt="Simulator Screenshot - iPhone 11 Pro Max - 2026-05-13 at 13 33 50" src="https://github.com/user-attachments/assets/a21c1cc0-86bd-415c-be4d-0a97eb5e302c" />
 
 
+## Your data
+
+Workouts, templates and exercises are kept in a database on the phone. There are
+no accounts and no servers.
+
+On iPhone, Jim also backs up to the user's own iCloud Drive, in a folder named
+"jim":
+
+- **When:** a few seconds after a change, and when the app leaves the screen. A
+  workout in progress is backed up once it ends.
+- **First time:** nothing is saved to iCloud until the user has seen a message
+  about it, with the option to turn it off. The switch is in Settings.
+- **Restoring:** a new install that finds a backup offers to restore it. Settings
+  > Restore from iCloud lists earlier ones.
+- **What's kept:** up to 10 backups per install, plus the one with the most
+  workouts. For each day that's the newest one and the fullest one.
+- **What's in it:** workouts, templates and exercises. The dark mode and lbs/kg
+  settings are not included.
+
+TestFlight and App Store builds are the same app to the phone, so installing one
+over the other keeps the data. They also share the same iCloud backups.
+
+Settings can also export and import the same data as a JSON file.
+
+The code is in `src/cloudBackup.ts` (what to save and keep), `src/BackupContext.tsx`
+(when), and `plugins/ios-src/CloudBackup*` (iCloud files).
+
 ## Getting Started
 
 Install dependencies:
@@ -56,3 +83,22 @@ If you need both platforms:
 ```bash
 npx expo prebuild --clean
 ```
+
+`ios/` and `android/` are generated and not committed. Prebuild deletes and
+recreates them, so make native changes in `plugins/` and `targets/`.
+
+## Releasing to TestFlight
+
+1. Set `version` and `ios.buildNumber` in `app.config.js`, and `version` in
+   `package.json`. The build number must be higher than the last one uploaded to
+   App Store Connect.
+2. Run `npx expo prebuild --platform ios --clean`.
+3. In Xcode, open `ios/jim.xcworkspace`, choose Product > Archive, then
+   Distribute App > App Store Connect.
+
+The app uses the iCloud container `iCloud.com.jaredkrajewski.jim`. Xcode's
+automatic signing sets it up the first time.
+
+If what the app stores or sends changes, also update the text at the bottom of
+Settings, the policy at https://www.jaredkrajewski.com/privacy/jim, and the App
+Privacy answers in App Store Connect.

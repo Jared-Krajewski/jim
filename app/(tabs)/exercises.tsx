@@ -8,6 +8,7 @@ import {
   getExercises,
   updateExercise,
 } from "@/src/db/database";
+import { useBackup } from "@/src/BackupContext";
 import { LBS_PER_KG, parseDecimal } from "@/src/units";
 import { useUnit } from "@/src/UnitContext";
 import { Ionicons } from "@expo/vector-icons";
@@ -46,6 +47,7 @@ export default function ExercisesScreen() {
   const theme = Colors[colorScheme ?? "light"];
   const styles = makeStyles(theme);
   const { unit } = useUnit();
+  const { restoreCount } = useBackup();
 
   const [exercises, setExercises] = useState<Exercise[]>([]);
   const [filter, setFilter] = useState<string>(ALL);
@@ -63,7 +65,9 @@ export default function ExercisesScreen() {
 
   const load = useCallback(() => {
     getExercises().then(setExercises).catch(console.error);
-  }, []);
+    // A backup can be restored while this screen is showing
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [restoreCount]);
 
   useFocusEffect(load);
 

@@ -10,6 +10,7 @@ import {
   getTemplates,
   reorderTemplates,
 } from "@/src/db/database";
+import { useBackup } from "@/src/BackupContext";
 import { useActiveWorkout } from "@/src/WorkoutContext";
 import { Ionicons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
@@ -44,6 +45,7 @@ export default function WorkoutsScreen() {
   const styles = makeStyles(theme);
   const router = useRouter();
   const { activeWorkout } = useActiveWorkout();
+  const { restoreCount } = useBackup();
 
   const [activeTab, setActiveTab] = useState<Tab>("templates");
   const [templates, setTemplates] = useState<WorkoutTemplate[]>([]);
@@ -143,7 +145,9 @@ export default function WorkoutsScreen() {
   const load = useCallback(() => {
     getTemplates().then(setTemplates).catch(console.error);
     getRecentSessions(30).then(setSessions).catch(console.error);
-  }, []);
+    // A backup can be restored while this screen is showing
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [restoreCount]);
 
   useFocusEffect(load);
 

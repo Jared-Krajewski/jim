@@ -7,6 +7,7 @@ import {
   WorkoutSession,
 } from "@/src/db/database";
 import { localDateString } from "@/src/dates";
+import { useBackup } from "@/src/BackupContext";
 import { useActiveWorkout } from "@/src/WorkoutContext";
 import { Ionicons } from "@expo/vector-icons";
 import { useFocusEffect, useRouter } from "expo-router";
@@ -210,15 +211,17 @@ export default function HomeScreen() {
   const [sessions, setSessions] = useState<WorkoutSession[]>([]);
   const [calendarDays, setCalendarDays] = useState<CalendarDay[]>([]);
   const { activeWorkout } = useActiveWorkout();
+  const { restoreCount } = useBackup();
 
   useFocusEffect(
     useCallback(() => {
       getRecentSessions(6).then(setSessions).catch(console.error);
       // The grid starts up to 370 days back (364, rewound to a Sunday)
       getWorkoutCalendarDates(371).then(setCalendarDays).catch(console.error);
-      // activeWorkout: a workout can auto-end while this screen is showing
+      // Both can change while this screen is showing: a workout can auto-end,
+      // and a new install can restore a backup.
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [activeWorkout]),
+    }, [activeWorkout, restoreCount]),
   );
 
   const todayISO = localDateString();

@@ -31,12 +31,30 @@ export async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
 let writeQueue: Promise<unknown> = Promise.resolve();
 
 /** Runs `task` after every earlier write has settled. Don't nest calls. */
-function enqueueWrite<T>(
+function enqueue<T>(
   task: (database: SQLite.SQLiteDatabase) => Promise<T>,
 ): Promise<T> {
   const run = writeQueue.then(async () => task(await getDatabase()));
   writeQueue = run.catch(() => {});
   return run;
+}
+
+const changeListeners = new Set<() => void>();
+
+/** Calls `listener` after each successful write. Returns an unsubscribe. */
+export function onDataChanged(listener: () => void): () => void {
+  changeListeners.add(listener);
+  return () => {
+    changeListeners.delete(listener);
+  };
+}
+
+async function enqueueWrite<T>(
+  task: (database: SQLite.SQLiteDatabase) => Promise<T>,
+): Promise<T> {
+  const result = await enqueue(task);
+  changeListeners.forEach((listener) => listener());
+  return result;
 }
 
 /** Runs one write statement in the queue. */
@@ -1231,31 +1249,66 @@ export type ExportPayload = {
   session_sets: SessionSet[];
 };
 
-export async function exportAllData(): Promise<ExportPayload> {
-  const database = await getDatabase();
-  const [exercises, templates, template_exercises, sessions] =
-    await Promise.all([
-      database.getAllAsync<Exercise>("SELECT * FROM exercises"),
-      database.getAllAsync<WorkoutTemplate>("SELECT * FROM workout_templates"),
-      database.getAllAsync<TemplateExercise>(
-        `SELECT te.*, e.name as exercise_name, e.muscle_group FROM template_exercises te
+/** Reads everything in the write queue, so a write can't land between the
+ *  queries and leave a backup whose sets point at a missing workout. */
+export function exportAllData(): Promise<ExportPayload> {
+  return enqueue(async (database) => {
+    const exercises = await database.getAllAsync<Exercise>(
+      "SELECT * FROM exercises",
+    );
+    const templates = await database.getAllAsync<WorkoutTemplate>(
+      "SELECT * FROM workout_templates",
+    );
+    const template_exercises = await database.getAllAsync<TemplateExercise>(
+      `SELECT te.*, e.name as exercise_name, e.muscle_group FROM template_exercises te
        JOIN exercises e ON e.id = te.exercise_id`,
-      ),
-      database.getAllAsync<WorkoutSession>("SELECT * FROM workout_sessions"),
-    ]);
-  const session_sets = await database.getAllAsync<SessionSet>(
-    `SELECT ss.*, e.name as exercise_name, e.muscle_group FROM session_sets ss
-     JOIN exercises e ON e.id = ss.exercise_id`,
+    );
+    const sessions = await database.getAllAsync<WorkoutSession>(
+      "SELECT * FROM workout_sessions",
+    );
+    const session_sets = await database.getAllAsync<SessionSet>(
+      `SELECT ss.*, e.name as exercise_name, e.muscle_group FROM session_sets ss
+       JOIN exercises e ON e.id = ss.exercise_id`,
+    );
+    return {
+      version: 1,
+      exported_at: new Date().toISOString(),
+      exercises,
+      templates,
+      template_exercises,
+      sessions,
+      session_sets,
+    };
+  });
+}
+
+/** The backup in `text`, or null if it isn't one. */
+export function parseBackup(text: string): ExportPayload | null {
+  try {
+    const payload = JSON.parse(text);
+    const isBackup =
+      payload?.version &&
+      [
+        payload.exercises,
+        payload.templates,
+        payload.template_exercises,
+        payload.sessions,
+        payload.session_sets,
+      ].every(Array.isArray);
+    return isBackup ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+/** False for a new install: no templates and no workouts yet. */
+export async function hasUserData(): Promise<boolean> {
+  const database = await getDatabase();
+  const row = await database.getFirstAsync<{ n: number }>(
+    `SELECT EXISTS (SELECT 1 FROM workout_sessions)
+         OR EXISTS (SELECT 1 FROM workout_templates) AS n`,
   );
-  return {
-    version: 1,
-    exported_at: new Date().toISOString(),
-    exercises,
-    templates,
-    template_exercises,
-    sessions,
-    session_sets,
-  };
+  return row?.n === 1;
 }
 
 export async function importAllData(payload: ExportPayload): Promise<void> {
