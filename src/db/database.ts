@@ -1,3 +1,4 @@
+import { toLbs } from "@/src/units";
 import * as SQLite from "expo-sqlite";
 
 let db: SQLite.SQLiteDatabase | null = null;
@@ -22,6 +23,41 @@ export async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
     });
   }
   return dbPromise;
+}
+
+// Tail of the write queue. All writes share one connection, and
+// withTransactionAsync isn't exclusive: a second BEGIN while one is open
+// fails, and its ROLLBACK then throws away the first transaction's work.
+let writeQueue: Promise<unknown> = Promise.resolve();
+
+/** Runs `task` after every earlier write has settled. Don't nest calls. */
+function enqueueWrite<T>(
+  task: (database: SQLite.SQLiteDatabase) => Promise<T>,
+): Promise<T> {
+  const run = writeQueue.then(async () => task(await getDatabase()));
+  writeQueue = run.catch(() => {});
+  return run;
+}
+
+/** Runs one write statement in the queue. */
+function write(
+  sql: string,
+  params: SQLite.SQLiteBindValue[],
+): Promise<SQLite.SQLiteRunResult> {
+  return enqueueWrite((database) => database.runAsync(sql, params));
+}
+
+/** Runs `task` in the queue as a single all-or-nothing transaction. */
+function writeTransaction<T>(
+  task: (database: SQLite.SQLiteDatabase) => Promise<T>,
+): Promise<T> {
+  return enqueueWrite(async (database) => {
+    let result!: T;
+    await database.withTransactionAsync(async () => {
+      result = await task(database);
+    });
+    return result;
+  });
 }
 
 async function initDatabase(database: SQLite.SQLiteDatabase): Promise<void> {
@@ -77,6 +113,17 @@ async function initDatabase(database: SQLite.SQLiteDatabase): Promise<void> {
       weight REAL NOT NULL DEFAULT 0,
       completed INTEGER NOT NULL DEFAULT 0
     );
+
+    CREATE INDEX IF NOT EXISTS idx_session_sets_session
+      ON session_sets(session_id);
+    CREATE INDEX IF NOT EXISTS idx_session_sets_exercise
+      ON session_sets(exercise_id);
+    CREATE INDEX IF NOT EXISTS idx_template_exercises_template
+      ON template_exercises(template_id);
+    CREATE INDEX IF NOT EXISTS idx_template_exercises_exercise
+      ON template_exercises(exercise_id);
+    CREATE INDEX IF NOT EXISTS idx_workout_sessions_template
+      ON workout_sessions(template_id);
   `);
 
   const verRow = await database.getFirstAsync<{ user_version: number }>(
@@ -105,6 +152,7 @@ async function initDatabase(database: SQLite.SQLiteDatabase): Promise<void> {
     await addColumnIfMissing(database, "template_exercises", "default_unit", "TEXT NOT NULL DEFAULT 'lbs'");
     await addColumnIfMissing(database, "workout_templates", "sort_order", "INTEGER NOT NULL DEFAULT 0");
     await addColumnIfMissing(database, "session_sets", "done_at", "INTEGER");
+    await addColumnIfMissing(database, "workout_sessions", "exercise_order", "TEXT");
   });
 
   // Versioned data migrations. Each step runs in a transaction together
@@ -455,6 +503,7 @@ export type WorkoutTemplate = {
   name: string;
   notes: string;
   created_at: number;
+  sort_order: number;
 };
 
 export type TemplateExercise = {
@@ -478,6 +527,9 @@ export type WorkoutSession = {
   started_at: number;
   completed_at: number | null;
   notes: string;
+  /** JSON array of exercise ids, read with parseExerciseOrder. Null when the
+   *  order was never set. */
+  exercise_order: string | null;
 };
 
 export type SessionSet = {
@@ -506,7 +558,7 @@ export type ProgressPoint = {
 export async function getExercises(): Promise<Exercise[]> {
   const database = await getDatabase();
   return database.getAllAsync<Exercise>(
-    "SELECT * FROM exercises ORDER BY name ASC",
+    "SELECT * FROM exercises ORDER BY name COLLATE NOCASE ASC",
   );
 }
 
@@ -518,8 +570,7 @@ export async function createExercise(
   defaultUnit = "lbs",
   defaultReps = 10,
 ): Promise<number> {
-  const database = await getDatabase();
-  const result = await database.runAsync(
+  const result = await write(
     "INSERT INTO exercises (name, muscle_group, notes, default_weight, default_unit, default_reps) VALUES (?, ?, ?, ?, ?, ?)",
     [name, muscleGroup, notes, defaultWeight, defaultUnit, defaultReps],
   );
@@ -535,16 +586,14 @@ export async function updateExercise(
   defaultUnit = "lbs",
   defaultReps = 10,
 ): Promise<void> {
-  const database = await getDatabase();
-  await database.runAsync(
+  await write(
     "UPDATE exercises SET name = ?, muscle_group = ?, notes = ?, default_weight = ?, default_unit = ?, default_reps = ? WHERE id = ?",
     [name, muscleGroup, notes, defaultWeight, defaultUnit, defaultReps, id],
   );
 }
 
 export async function deleteExercise(id: number): Promise<void> {
-  const database = await getDatabase();
-  await database.runAsync("DELETE FROM exercises WHERE id = ?", [id]);
+  await write("DELETE FROM exercises WHERE id = ?", [id]);
 }
 
 // ─── Template Queries ────────────────────────────────────────────────────────
@@ -582,8 +631,7 @@ export async function createTemplate(
   name: string,
   notes: string,
 ): Promise<number> {
-  const database = await getDatabase();
-  const result = await database.runAsync(
+  const result = await write(
     "INSERT INTO workout_templates (name, notes) VALUES (?, ?)",
     [name, notes],
   );
@@ -595,26 +643,27 @@ export async function updateTemplate(
   name: string,
   notes: string,
 ): Promise<void> {
-  const database = await getDatabase();
-  await database.runAsync(
+  await write(
     "UPDATE workout_templates SET name = ?, notes = ? WHERE id = ?",
     [name, notes, id],
   );
 }
 
 export async function deleteTemplate(id: number): Promise<void> {
-  const database = await getDatabase();
-  // Delete all sessions (and their sets via CASCADE) tied to this template
-  // so progress data doesn't show stale history
-  await database.runAsync(
-    "DELETE FROM workout_sessions WHERE template_id = ?",
-    [id],
-  );
-  await database.runAsync("DELETE FROM workout_templates WHERE id = ?", [id]);
+  await writeTransaction(async (database) => {
+    // Delete finished sessions (and their sets via CASCADE) tied to this
+    // template so progress data doesn't show stale history. A workout still in
+    // progress is kept: the foreign key just clears its template_id.
+    await database.runAsync(
+      "DELETE FROM workout_sessions WHERE template_id = ? AND completed_at IS NOT NULL",
+      [id],
+    );
+    await database.runAsync("DELETE FROM workout_templates WHERE id = ?", [id]);
+  });
 }
 
 /** Adds an exercise to a template at the top of the list (sort_order 0),
- *  shifting all existing exercises down by one. */
+ *  shifting all existing exercises down by one. No-op if it's already there. */
 export async function addExerciseToTemplateAtTop(
   templateId: number,
   exerciseId: number,
@@ -623,8 +672,12 @@ export async function addExerciseToTemplateAtTop(
   defaultWeight = 0,
   defaultUnit = "lbs",
 ): Promise<void> {
-  const database = await getDatabase();
-  await database.withTransactionAsync(async () => {
+  await writeTransaction(async (database) => {
+    const existing = await database.getFirstAsync(
+      "SELECT id FROM template_exercises WHERE template_id = ? AND exercise_id = ?",
+      [templateId, exerciseId],
+    );
+    if (existing) return;
     await database.runAsync(
       "UPDATE template_exercises SET sort_order = sort_order + 1 WHERE template_id = ?",
       [templateId],
@@ -645,16 +698,14 @@ export async function updateTemplateExercise(
   defaultWeight = 0,
   defaultUnit = "lbs",
 ): Promise<void> {
-  const database = await getDatabase();
-  await database.runAsync(
+  await write(
     "UPDATE template_exercises SET default_sets = ?, default_reps = ?, default_weight = ?, default_unit = ? WHERE id = ?",
     [defaultSets, defaultReps, defaultWeight, defaultUnit, id],
   );
 }
 
 export async function removeExerciseFromTemplate(id: number): Promise<void> {
-  const database = await getDatabase();
-  await database.runAsync("DELETE FROM template_exercises WHERE id = ?", [id]);
+  await write("DELETE FROM template_exercises WHERE id = ?", [id]);
 }
 
 // ─── Session Queries ─────────────────────────────────────────────────────────
@@ -674,6 +725,28 @@ export async function getInProgressSession(): Promise<WorkoutSession | null> {
   );
 }
 
+/** The saved order of a session's exercises, or [] if there isn't one. */
+export function parseExerciseOrder(
+  session: Pick<WorkoutSession, "exercise_order">,
+): number[] {
+  try {
+    const order: unknown = JSON.parse(session.exercise_order ?? "[]");
+    return Array.isArray(order) ? order.filter(Number.isInteger) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveExerciseOrder(
+  sessionId: number,
+  exerciseIds: number[],
+): Promise<void> {
+  await write("UPDATE workout_sessions SET exercise_order = ? WHERE id = ?", [
+    JSON.stringify(exerciseIds),
+    sessionId,
+  ]);
+}
+
 export async function getSessionSets(sessionId: number): Promise<SessionSet[]> {
   const database = await getDatabase();
   return database.getAllAsync<SessionSet>(
@@ -691,8 +764,7 @@ export async function createSession(
   templateId: number | null,
   date: string,
 ): Promise<number> {
-  const database = await getDatabase();
-  const result = await database.runAsync(
+  const result = await write(
     "INSERT INTO workout_sessions (name, template_id, date) VALUES (?, ?, ?)",
     [name, templateId, date],
   );
@@ -704,54 +776,54 @@ export async function createSession(
 export const MAX_WORKOUT_SECONDS = 2 * 60 * 60;
 
 export async function completeSession(id: number): Promise<void> {
-  const database = await getDatabase();
-  // Cap the end time at the max duration so a workout left running in the
-  // background doesn't record an inflated duration. The completed_at guard
-  // makes this a no-op when another path already ended the session.
-  const result = await database.runAsync(
-    `UPDATE workout_sessions
-     SET completed_at = MIN(CAST(strftime('%s', 'now') AS INTEGER), started_at + ?)
-     WHERE id = ? AND completed_at IS NULL`,
-    [MAX_WORKOUT_SECONDS, id],
-  );
-  if (result.changes === 0) return;
-  await syncTemplateWeightsFromSession(id);
-  await syncTemplateOrderFromSession(id);
+  await writeTransaction(async (database) => {
+    // Cap the end time at the max duration so a workout left running in the
+    // background doesn't record an inflated duration. The completed_at guard
+    // makes this a no-op when another path already ended the session.
+    const result = await database.runAsync(
+      `UPDATE workout_sessions
+       SET completed_at = MIN(CAST(strftime('%s', 'now') AS INTEGER), started_at + ?)
+       WHERE id = ? AND completed_at IS NULL`,
+      [MAX_WORKOUT_SECONDS, id],
+    );
+    if (result.changes === 0) return;
+    const session = await database.getFirstAsync<{
+      template_id: number | null;
+    }>("SELECT template_id FROM workout_sessions WHERE id = ?", [id]);
+    if (!session?.template_id) return;
+    await syncTemplateWeightsFromSession(database, id, session.template_id);
+    await syncTemplateOrderFromSession(database, id, session.template_id);
+  });
 }
 
 /** Pushes each exercise's first-set weight from a finished session back into
  *  the originating template, so the template tracks your current working
- *  weight instead of staying pinned to whatever it was when created. */
-async function syncTemplateWeightsFromSession(sessionId: number): Promise<void> {
-  const database = await getDatabase();
-  const session = await database.getFirstAsync<{ template_id: number | null }>(
-    "SELECT template_id FROM workout_sessions WHERE id = ?",
+ *  weight instead of staying pinned to whatever it was when created. Session
+ *  weights are in lbs, so the template's unit has to be updated with it. */
+async function syncTemplateWeightsFromSession(
+  database: SQLite.SQLiteDatabase,
+  sessionId: number,
+  templateId: number,
+): Promise<void> {
+  const sets = await database.getAllAsync<{
+    exercise_id: number;
+    weight: number;
+  }>(
+    `SELECT exercise_id, weight FROM session_sets
+     WHERE session_id = ?
+     ORDER BY set_number ASC, id ASC`,
     [sessionId],
   );
-  if (!session?.template_id) return;
-  const templateId = session.template_id;
-
-  const exercises = await database.getAllAsync<{ exercise_id: number }>(
-    "SELECT DISTINCT exercise_id FROM session_sets WHERE session_id = ?",
-    [sessionId],
-  );
-
-  await database.withTransactionAsync(async () => {
-    for (const { exercise_id: exerciseId } of exercises) {
-      const firstSet = await database.getFirstAsync<{ weight: number }>(
-        `SELECT weight FROM session_sets
-         WHERE session_id = ? AND exercise_id = ?
-         ORDER BY set_number ASC, id ASC
-         LIMIT 1`,
-        [sessionId, exerciseId],
-      );
-      if (!firstSet) continue;
-      await database.runAsync(
-        "UPDATE template_exercises SET default_weight = ? WHERE template_id = ? AND exercise_id = ?",
-        [firstSet.weight, templateId, exerciseId],
-      );
-    }
-  });
+  const firstWeights = new Map<number, number>();
+  for (const { exercise_id, weight } of sets) {
+    if (!firstWeights.has(exercise_id)) firstWeights.set(exercise_id, weight);
+  }
+  for (const [exerciseId, weight] of firstWeights) {
+    await database.runAsync(
+      "UPDATE template_exercises SET default_weight = ?, default_unit = 'lbs' WHERE template_id = ? AND exercise_id = ?",
+      [weight, templateId, exerciseId],
+    );
+  }
 }
 
 /** Reorders the originating template to match the order exercises were
@@ -759,15 +831,11 @@ async function syncTemplateWeightsFromSession(sessionId: number): Promise<void> 
  *  actually did it. Template exercises that weren't marked done keep their
  *  relative order after the done ones; exercises not on the template are
  *  ignored. No-op if nothing was marked done. */
-async function syncTemplateOrderFromSession(sessionId: number): Promise<void> {
-  const database = await getDatabase();
-  const session = await database.getFirstAsync<{ template_id: number | null }>(
-    "SELECT template_id FROM workout_sessions WHERE id = ?",
-    [sessionId],
-  );
-  if (!session?.template_id) return;
-  const templateId = session.template_id;
-
+async function syncTemplateOrderFromSession(
+  database: SQLite.SQLiteDatabase,
+  sessionId: number,
+  templateId: number,
+): Promise<void> {
   const doneRows = await database.getAllAsync<{ exercise_id: number }>(
     `SELECT exercise_id FROM session_sets
      WHERE session_id = ? AND completed = 1 AND done_at IS NOT NULL
@@ -797,36 +865,72 @@ async function syncTemplateOrderFromSession(sessionId: number): Promise<void> {
     .filter((eid) => !doneOrder.includes(eid));
   const finalOrder = [...doneOrder, ...notDone];
 
-  await database.withTransactionAsync(async () => {
-    for (let i = 0; i < finalOrder.length; i++) {
-      const rowId = rowIdByExerciseId.get(finalOrder[i]);
-      if (rowId === undefined) continue;
-      await database.runAsync(
-        "UPDATE template_exercises SET sort_order = ? WHERE id = ?",
-        [i, rowId],
-      );
+  for (let i = 0; i < finalOrder.length; i++) {
+    const rowId = rowIdByExerciseId.get(finalOrder[i]);
+    if (rowId === undefined) continue;
+    await database.runAsync(
+      "UPDATE template_exercises SET sort_order = ? WHERE id = ?",
+      [i, rowId],
+    );
+  }
+}
+
+export async function deleteSession(id: number): Promise<void> {
+  await write("DELETE FROM workout_sessions WHERE id = ?", [id]);
+}
+
+const INSERT_SET_SQL = `
+  INSERT INTO session_sets (session_id, exercise_id, set_number, reps, weight)
+  SELECT ?1, ?2, COALESCE(MAX(set_number), 0) + 1, ?3, ?4
+  FROM session_sets WHERE session_id = ?1 AND exercise_id = ?2`;
+
+/** Appends a set to an exercise in a session. `weight` is in lbs. */
+export async function addSet(
+  sessionId: number,
+  exerciseId: number,
+  reps: number,
+  weight: number,
+): Promise<void> {
+  await write(INSERT_SET_SQL, [sessionId, exerciseId, reps, weight]);
+}
+
+/** Starts a session off with one set per template exercise. */
+export async function addTemplateSets(
+  sessionId: number,
+  templateExercises: TemplateExercise[],
+): Promise<void> {
+  await writeTransaction(async (database) => {
+    for (const te of templateExercises) {
+      await database.runAsync(INSERT_SET_SQL, [
+        sessionId,
+        te.exercise_id,
+        te.default_reps,
+        toLbs(te.default_weight ?? 0, te.default_unit),
+      ]);
     }
   });
 }
 
-export async function deleteSession(id: number): Promise<void> {
-  const database = await getDatabase();
-  await database.runAsync("DELETE FROM workout_sessions WHERE id = ?", [id]);
-}
-
-export async function addSet(
+/** Adds an exercise to a session, or another set of it if it's already there.
+ *  An exercise that was marked done is reopened. `weight` is in lbs. */
+export async function addExerciseToSession(
   sessionId: number,
   exerciseId: number,
-  setNumber: number,
   reps: number,
   weight: number,
-): Promise<number> {
-  const database = await getDatabase();
-  const result = await database.runAsync(
-    "INSERT INTO session_sets (session_id, exercise_id, set_number, reps, weight) VALUES (?, ?, ?, ?, ?)",
-    [sessionId, exerciseId, setNumber, reps, weight],
-  );
-  return result.lastInsertRowId;
+): Promise<void> {
+  await writeTransaction(async (database) => {
+    await database.runAsync(
+      "UPDATE session_sets SET completed = 0, done_at = NULL WHERE session_id = ? AND exercise_id = ?",
+      [sessionId, exerciseId],
+    );
+    await database.runAsync(INSERT_SET_SQL, [
+      sessionId,
+      exerciseId,
+      reps,
+      weight,
+    ]);
+  });
 }
 
 export async function updateSet(
@@ -834,16 +938,14 @@ export async function updateSet(
   reps: number,
   weight: number,
 ): Promise<void> {
-  const database = await getDatabase();
-  await database.runAsync(
+  await write(
     "UPDATE session_sets SET reps = ?, weight = ? WHERE id = ?",
     [reps, weight, id],
   );
 }
 
 export async function deleteSet(id: number): Promise<void> {
-  const database = await getDatabase();
-  await database.runAsync("DELETE FROM session_sets WHERE id = ?", [id]);
+  await write("DELETE FROM session_sets WHERE id = ?", [id]);
 }
 
 /** Marks all sets for an exercise within a session as done/not-done. Used to
@@ -854,8 +956,7 @@ export async function setExerciseSetsCompleted(
   exerciseId: number,
   completed: boolean,
 ): Promise<void> {
-  const database = await getDatabase();
-  await database.runAsync(
+  await write(
     "UPDATE session_sets SET completed = ?, done_at = ? WHERE session_id = ? AND exercise_id = ?",
     [completed ? 1 : 0, completed ? Date.now() : null, sessionId, exerciseId],
   );
@@ -1004,8 +1105,7 @@ export async function getSessionMuscleGroupVolumes(
 export async function reorderTemplateExercises(
   orderedIds: number[],
 ): Promise<void> {
-  const database = await getDatabase();
-  await database.withTransactionAsync(async () => {
+  await writeTransaction(async (database) => {
     for (let i = 0; i < orderedIds.length; i++) {
       await database.runAsync(
         "UPDATE template_exercises SET sort_order = ? WHERE id = ?",
@@ -1023,7 +1123,7 @@ export async function getExercisesWithData(): Promise<Exercise[]> {
      JOIN session_sets ss ON ss.exercise_id = e.id
      JOIN workout_sessions ws ON ws.id = ss.session_id
      WHERE ws.completed_at IS NOT NULL
-     ORDER BY e.name ASC`,
+     ORDER BY e.name COLLATE NOCASE ASC`,
   );
 }
 
@@ -1031,7 +1131,15 @@ export async function getExercisesWithData(): Promise<Exercise[]> {
 export async function createTemplateFromSession(
   sessionId: number,
 ): Promise<number> {
-  const database = await getDatabase();
+  return writeTransaction((database) =>
+    copySessionToTemplate(database, sessionId),
+  );
+}
+
+async function copySessionToTemplate(
+  database: SQLite.SQLiteDatabase,
+  sessionId: number,
+): Promise<number> {
   // Create an empty template (user will fill in the name on the edit screen)
   const result = await database.runAsync(
     "INSERT INTO workout_templates (name, notes) VALUES (?, ?)",
@@ -1101,8 +1209,7 @@ export async function createTemplateFromSession(
 
 /** Persist a new sort order for templates (orderedIds[0] = first in list) */
 export async function reorderTemplates(orderedIds: number[]): Promise<void> {
-  const database = await getDatabase();
-  await database.withTransactionAsync(async () => {
+  await writeTransaction(async (database) => {
     for (let i = 0; i < orderedIds.length; i++) {
       await database.runAsync(
         "UPDATE workout_templates SET sort_order = ? WHERE id = ?",
@@ -1152,19 +1259,40 @@ export async function exportAllData(): Promise<ExportPayload> {
 }
 
 export async function importAllData(payload: ExportPayload): Promise<void> {
-  const database = await getDatabase();
-  await database.withTransactionAsync(async () => {
+  await writeTransaction(async (database) => {
     // Step 1: Build a mapping from payload exercise IDs → DB exercise IDs.
     // Exercises that exactly match an existing entry (name + muscle_group) are
-    // reused so seeded exercises are never deleted or duplicated.
+    // reused so seeded exercises are never deleted or duplicated. Each entry is
+    // matched once, same id first, so two exercises that share a name don't
+    // merge or overwrite each other's defaults.
     const exerciseIdMap = new Map<number, number>();
+    const matchedIds = new Set<number>();
     for (const e of payload.exercises) {
-      const existing = await database.getFirstAsync<{ id: number }>(
-        "SELECT id FROM exercises WHERE name = ? AND muscle_group = ?",
-        [e.name, e.muscle_group],
+      const candidates = await database.getAllAsync<{ id: number }>(
+        `SELECT id FROM exercises WHERE name = ? AND muscle_group = ?
+         ORDER BY id = ? DESC, id ASC`,
+        [e.name, e.muscle_group, e.id],
       );
+      const existing = candidates.find((c) => !matchedIds.has(c.id));
       if (existing) {
+        matchedIds.add(existing.id);
         exerciseIdMap.set(e.id, existing.id);
+        // Fields missing from an older backup keep their current value.
+        await database.runAsync(
+          `UPDATE exercises SET
+             notes = COALESCE(?, notes),
+             default_weight = COALESCE(?, default_weight),
+             default_unit = COALESCE(?, default_unit),
+             default_reps = COALESCE(?, default_reps)
+           WHERE id = ?`,
+          [
+            e.notes ?? null,
+            e.default_weight ?? null,
+            e.default_unit ?? null,
+            e.default_reps ?? null,
+            existing.id,
+          ],
+        );
       } else {
         const result = await database.runAsync(
           `INSERT INTO exercises
@@ -1180,6 +1308,7 @@ export async function importAllData(payload: ExportPayload): Promise<void> {
             e.created_at,
           ],
         );
+        matchedIds.add(result.lastInsertRowId);
         exerciseIdMap.set(e.id, result.lastInsertRowId);
       }
     }
@@ -1195,8 +1324,8 @@ export async function importAllData(payload: ExportPayload): Promise<void> {
     // Step 3: Restore templates.
     for (const t of payload.templates) {
       await database.runAsync(
-        `INSERT OR REPLACE INTO workout_templates (id, name, notes, created_at) VALUES (?, ?, ?, ?)`,
-        [t.id, t.name, t.notes, t.created_at],
+        `INSERT OR REPLACE INTO workout_templates (id, name, notes, created_at, sort_order) VALUES (?, ?, ?, ?, ?)`,
+        [t.id, t.name, t.notes, t.created_at, t.sort_order ?? 0],
       );
     }
 
@@ -1223,10 +1352,13 @@ export async function importAllData(payload: ExportPayload): Promise<void> {
     // Step 5: Restore sessions. The date is re-derived from the start time in
     // local time, since older exports stored UTC dates.
     for (const s of payload.sessions) {
+      const order = parseExerciseOrder(s).map(
+        (eid) => exerciseIdMap.get(eid) ?? eid,
+      );
       await database.runAsync(
         `INSERT OR REPLACE INTO workout_sessions
-           (id, name, template_id, date, started_at, completed_at, notes)
-         VALUES (?, ?, ?, date(?, 'unixepoch', 'localtime'), ?, ?, ?)`,
+           (id, name, template_id, date, started_at, completed_at, notes, exercise_order)
+         VALUES (?, ?, ?, date(?, 'unixepoch', 'localtime'), ?, ?, ?, ?)`,
         [
           s.id,
           s.name,
@@ -1235,6 +1367,7 @@ export async function importAllData(payload: ExportPayload): Promise<void> {
           s.started_at,
           s.completed_at,
           s.notes,
+          order.length > 0 ? JSON.stringify(order) : null,
         ],
       );
     }

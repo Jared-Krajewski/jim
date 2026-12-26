@@ -2,6 +2,7 @@ import Colors from "@/constants/Colors";
 import { ExportPayload, exportAllData, importAllData } from "@/src/db/database";
 import { useAppTheme } from "@/src/ThemeContext";
 import { useUnit } from "@/src/UnitContext";
+import { useActiveWorkout } from "@/src/WorkoutContext";
 import { Ionicons } from "@expo/vector-icons";
 import * as DocumentPicker from "expo-document-picker";
 import { File, Paths } from "expo-file-system";
@@ -35,6 +36,7 @@ function DragHandle({ theme }: { theme: (typeof Colors)["light"] }) {
 export default function SettingsScreen() {
   const { colorScheme, setColorScheme } = useAppTheme();
   const { unit, setUnit } = useUnit();
+  const { setActiveWorkout, refreshActiveWorkout } = useActiveWorkout();
   const theme = Colors[colorScheme];
   const isDark = colorScheme === "dark";
   const [busy, setBusy] = useState(false);
@@ -106,7 +108,7 @@ export default function SettingsScreen() {
 
       Alert.alert(
         "Restore from backup?",
-        `This will restore your data from backup:\n• ${payload.exercises.length} exercises (existing exercises preserved)\n• ${templateCount} templates\n• ${sessionCount} sessions\n\nCurrent templates and session history will be replaced.`,
+        `This will restore your data from backup:\n• ${payload.exercises.length} exercises (weight, reps and notes come from the backup)\n• ${templateCount} templates\n• ${sessionCount} sessions\n\nCurrent templates and session history will be replaced. Exercises that aren't in the backup are kept.`,
         [
           { text: "Cancel", style: "cancel" },
           {
@@ -116,6 +118,10 @@ export default function SettingsScreen() {
               setBusy(true);
               try {
                 await importAllData(payload);
+                // The restore replaced every session, including any in progress.
+                // Clear first: a restored one can have the same id.
+                setActiveWorkout(null);
+                await refreshActiveWorkout();
                 Alert.alert("Done", "Data restored successfully.");
               } catch (e) {
                 console.error(e);

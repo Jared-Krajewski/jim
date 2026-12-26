@@ -62,6 +62,24 @@ export default function WorkoutsScreen() {
   // Absolute Y of the template list container on screen
   const listContainerY = useRef(0);
   const isDraggingRef = useRef(false);
+  const panGrantedRef = useRef(false);
+
+  function resetDrag() {
+    dragYAnim.setValue(0);
+    isDraggingRef.current = false;
+    panGrantedRef.current = false;
+    draggingIdxRef.current = -1;
+    hoverIdxRef.current = -1;
+    setDraggingIdx(-1);
+    setHoverIdx(-1);
+  }
+
+  // The PanResponder only takes over once the finger moves. If the handle is
+  // released before that, nothing else ends the drag, and it would hijack the
+  // next touch on the screen.
+  function cancelUnmovedDrag() {
+    if (isDraggingRef.current && !panGrantedRef.current) resetDrag();
+  }
 
   // PanResponder only stores these handlers; refs are read inside them at
   // gesture time, not during render.
@@ -74,6 +92,7 @@ export default function WorkoutsScreen() {
       // Capture phase: steal touches from children when a drag is active
       onMoveShouldSetPanResponderCapture: () => isDraggingRef.current,
       onPanResponderGrant: (e) => {
+        panGrantedRef.current = true;
         dragStartAbsY.current = e.nativeEvent.pageY;
         dragYAnim.setValue(0);
       },
@@ -115,22 +134,9 @@ export default function WorkoutsScreen() {
             return next;
           });
         }
-        // Reset drag state
-        dragYAnim.setValue(0);
-        isDraggingRef.current = false;
-        draggingIdxRef.current = -1;
-        hoverIdxRef.current = -1;
-        setDraggingIdx(-1);
-        setHoverIdx(-1);
+        resetDrag();
       },
-      onPanResponderTerminate: () => {
-        dragYAnim.setValue(0);
-        isDraggingRef.current = false;
-        draggingIdxRef.current = -1;
-        hoverIdxRef.current = -1;
-        setDraggingIdx(-1);
-        setHoverIdx(-1);
-      },
+      onPanResponderTerminate: resetDrag,
     }),
   );
 
@@ -142,17 +148,21 @@ export default function WorkoutsScreen() {
   useFocusEffect(load);
 
   function confirmDeleteTemplate(t: WorkoutTemplate) {
-    Alert.alert("Delete Template", `Delete "${t.name}"?`, [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Delete",
-        style: "destructive",
-        onPress: async () => {
-          await deleteTemplate(t.id);
-          load();
+    Alert.alert(
+      "Delete Template",
+      `Delete "${t.name}"? Finished workouts logged from it are deleted too. This cannot be undone.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: async () => {
+            await deleteTemplate(t.id);
+            load();
+          },
         },
-      },
-    ]);
+      ],
+    );
   }
 
   function confirmDeleteSession(s: WorkoutSession) {
@@ -354,6 +364,7 @@ export default function WorkoutsScreen() {
                         draggingIdxRef.current = idx;
                         hoverIdxRef.current = idx;
                         isDraggingRef.current = true;
+                        panGrantedRef.current = false;
                         dragYAnim.setValue(0);
                         setDraggingIdx(idx);
                         setHoverIdx(idx);
@@ -361,6 +372,7 @@ export default function WorkoutsScreen() {
                           Haptics.ImpactFeedbackStyle.Medium,
                         ).catch(() => {});
                       }}
+                      onPressOut={cancelUnmovedDrag}
                       delayLongPress={200}
                       activeOpacity={0.6}
                     >

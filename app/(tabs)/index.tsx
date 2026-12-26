@@ -10,7 +10,7 @@ import { localDateString } from "@/src/dates";
 import { useActiveWorkout } from "@/src/WorkoutContext";
 import { Ionicons } from "@expo/vector-icons";
 import { useFocusEffect, useRouter } from "expo-router";
-import React, { useCallback, useRef, useState } from "react";
+import React, { memo, useCallback, useRef, useState } from "react";
 import {
   ScrollView,
   StyleSheet,
@@ -39,7 +39,12 @@ interface HeatmapProps {
   theme: (typeof Colors)["light"];
 }
 
-function ActivityHeatmap({ data, colorScheme, theme }: HeatmapProps) {
+// Memoized: ~370 cells that only change when the workout data or theme does
+const ActivityHeatmap = memo(function ActivityHeatmap({
+  data,
+  colorScheme,
+  theme,
+}: HeatmapProps) {
   const isDark = colorScheme === "dark";
   const scrollRef = useRef<ScrollView>(null);
 
@@ -71,11 +76,15 @@ function ActivityHeatmap({ data, colorScheme, theme }: HeatmapProps) {
   const monthLabels: { weekIdx: number; label: string }[] = [];
   let lastMonth = -1;
   weeks.forEach((week, wi) => {
-    const m = new Date(week[0]).getMonth();
+    // Parse as a local date; new Date("YYYY-MM-DD") is UTC, which lands on the
+    // previous day (and sometimes month) west of Greenwich.
+    const [y, mo, d] = week[0].split("-").map(Number);
+    const weekStart = new Date(y, mo - 1, d);
+    const m = weekStart.getMonth();
     if (m !== lastMonth) {
       monthLabels.push({
         weekIdx: wi,
-        label: new Date(week[0]).toLocaleString("default", { month: "short" }),
+        label: weekStart.toLocaleString("default", { month: "short" }),
       });
       lastMonth = m;
     }
@@ -166,7 +175,7 @@ function ActivityHeatmap({ data, colorScheme, theme }: HeatmapProps) {
       </ScrollView>
     </View>
   );
-}
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -185,7 +194,8 @@ function daysBetween(dateStr: string) {
   const then = new Date(y, m - 1, d);
   const now = new Date();
   const msPerDay = 86400000;
-  const diff = Math.floor(
+  // Rounded because a daylight saving change makes one of the days 23h or 25h
+  const diff = Math.round(
     (now.setHours(0, 0, 0, 0) - then.setHours(0, 0, 0, 0)) / msPerDay,
   );
   if (diff === 0) return "Today";
@@ -204,8 +214,11 @@ export default function HomeScreen() {
   useFocusEffect(
     useCallback(() => {
       getRecentSessions(6).then(setSessions).catch(console.error);
-      getWorkoutCalendarDates(365).then(setCalendarDays).catch(console.error);
-    }, []),
+      // The grid starts up to 370 days back (364, rewound to a Sunday)
+      getWorkoutCalendarDates(371).then(setCalendarDays).catch(console.error);
+      // activeWorkout: a workout can auto-end while this screen is showing
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [activeWorkout]),
   );
 
   const todayISO = localDateString();

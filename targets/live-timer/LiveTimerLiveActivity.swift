@@ -27,13 +27,13 @@ struct LiveTimerLiveActivity: Widget {
                 }
 
             } compactLeading: {
-                DynamicIslandCompactLeadingTimerView(
+                DynamicIslandCompactLeadingTimerView(endTime: context.state.endTime)
+
+            } compactTrailing: {
+                DynamicIslandCompactTrailingTimerView(
                     endTime: context.state.endTime,
                     totalSeconds: context.state.totalSeconds
                 )
-
-            } compactTrailing: {
-                DynamicIslandCompactTrailingTimerView(endTime: context.state.endTime)
 
             } minimal: {
                 DynamicIslandMinimalTimerView(endTime: context.state.endTime)
@@ -221,53 +221,6 @@ private struct DynamicIslandExpandedTimerView: View {
 private struct DynamicIslandCompactLeadingTimerView: View {
 
     let endTime: Date
-    let totalSeconds: Int
-
-    var body: some View {
-
-        TimelineView(.periodic(from: .now, by: 1)) { timeline in
-            let isFinished = timeline.date >= endTime
-
-            if isFinished {
-
-                Text(shortFormatSeconds(totalSeconds))
-                    .font(
-                        .system(
-                            size: 16,
-                            design: .monospaced
-                        ).weight(.bold)
-                    )
-                    .foregroundColor(.green)
-                    .monospacedDigit()
-                    .frame(width: 42, alignment: .center)
-                    .fixedSize()
-
-            } else {
-
-                Text(
-                    timerInterval: timeline.date...endTime,
-                    pauseTime: nil,
-                    countsDown: true,
-                    showsHours: false
-                )
-                .font(
-                    .system(
-                        size: 16,
-                        design: .monospaced
-                    ).weight(.bold)
-                )
-                .foregroundColor(.blue)
-                .monospacedDigit()
-                .frame(width: 42, alignment: .center)
-                .fixedSize()
-            }
-        }
-    }
-}
-
-private struct DynamicIslandCompactTrailingTimerView: View {
-
-    let endTime: Date
 
     var body: some View {
 
@@ -277,19 +230,63 @@ private struct DynamicIslandCompactTrailingTimerView: View {
             if isFinished {
 
                 Image(systemName: "timer")
-                    .font(.system(size: 16, weight: .bold))
+                    .font(.system(size: 14, weight: .bold))
                     .foregroundColor(.green)
+                    .frame(width: 18, height: 18)
 
             } else {
 
                 ProgressView(
                     timerInterval: timeline.date...endTime,
-                    countsDown: true
+                    countsDown: true,
+                    label: { EmptyView() },
+                    currentValueLabel: { EmptyView() }
                 )
                 .progressViewStyle(.circular)
                 .tint(.blue)
-                .foregroundStyle(.clear)
+                .frame(width: 18, height: 18)
             }
+        }
+    }
+}
+
+// When another app also has a Live Activity, iOS 27 squeezes the leading and
+// trailing views side by side into roughly 55pt, so both are sized to fit that.
+// Text(timerInterval:) is greedy, so it is capped with maxWidth and
+// trailing-aligned instead of fixed-size.
+private struct DynamicIslandCompactTrailingTimerView: View {
+
+    let endTime: Date
+    let totalSeconds: Int
+
+    var body: some View {
+
+        TimelineView(.periodic(from: .now, by: 1)) { timeline in
+            let isFinished = timeline.date >= endTime
+
+            Group {
+
+                if isFinished {
+
+                    Text(shortFormatSeconds(totalSeconds))
+                        .foregroundColor(.green)
+
+                } else {
+
+                    Text(
+                        timerInterval: timeline.date...endTime,
+                        pauseTime: nil,
+                        countsDown: true,
+                        showsHours: false
+                    )
+                    .foregroundColor(.blue)
+                }
+            }
+            .font(.system(size: 14, weight: .semibold).monospacedDigit())
+            .multilineTextAlignment(.trailing)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .frame(maxWidth: 36, alignment: .trailing)
         }
     }
 }

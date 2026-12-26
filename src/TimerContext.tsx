@@ -141,6 +141,8 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
   function scheduleNotification(endTimeMs: number) {
     const msFromNow = endTimeMs - Date.now();
     if (msFromNow <= 0) return;
+    // Stopped or restarted while the previous notification was being cancelled
+    if (endTimeRef.current !== endTimeMs) return;
     Notifications.scheduleNotificationAsync({
       identifier: "rest-timer",
       content: {

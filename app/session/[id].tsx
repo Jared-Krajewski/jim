@@ -11,6 +11,7 @@ import {
   getSessionMuscleGroupVolumes,
   getSessionSets,
 } from "@/src/db/database";
+import { LBS_PER_KG } from "@/src/units";
 import { useUnit } from "@/src/UnitContext";
 import { Ionicons } from "@expo/vector-icons";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
@@ -85,7 +86,7 @@ export default function SessionDetailScreen() {
 
   // Convert stored-lbs value to display unit
   const toDisplay = (lbs: number) =>
-    unit === "kg" ? Math.round((lbs / 2.20462) * 10) / 10 : lbs;
+    unit === "kg" ? Math.round((lbs / LBS_PER_KG) * 10) / 10 : lbs;
 
   const [session, setSession] = useState<WorkoutSession | null>(null);
   const [groups, setGroups] = useState<ExerciseGroup[]>([]);
@@ -442,7 +443,7 @@ export default function SessionDetailScreen() {
                 </Text>
               </View>
 
-              {group.sets.map((s) => (
+              {group.sets.map((s, i) => (
                 <View
                   key={s.id}
                   style={[styles.setRow, { borderBottomColor: theme.border }]}
@@ -469,7 +470,7 @@ export default function SessionDetailScreen() {
                         },
                       ]}
                     >
-                      {s.set_number}
+                      {i + 1}
                     </Text>
                   </View>
                   <Text style={[styles.setCell, { color: theme.text }]}>

@@ -15,6 +15,7 @@ import {
   getSessionDurations,
 } from "@/src/db/database";
 import { localDateString } from "@/src/dates";
+import { LBS_PER_KG } from "@/src/units";
 import { useUnit } from "@/src/UnitContext";
 import { Ionicons } from "@expo/vector-icons";
 import { useFocusEffect } from "expo-router";
@@ -51,7 +52,7 @@ export default function ProgressScreen() {
   // All session weights are stored as lbs. Convert for display.
   const toDisplay = (lbs: number) =>
     unit === "kg"
-      ? Math.round((lbs / 2.20462) * 10) / 10
+      ? Math.round((lbs / LBS_PER_KG) * 10) / 10
       : Math.round(lbs * 10) / 10;
 
   const [trackMode, setTrackMode] = useState<TrackMode>("total");
@@ -63,7 +64,9 @@ export default function ProgressScreen() {
     MUSCLE_GROUPS[0],
   );
   const [progress, setProgress] = useState<ProgressPoint[]>([]);
-  const [mode, setMode] = useState<ChartMode>("weight");
+  const [exerciseMode, setExerciseMode] = useState<ChartMode>("weight");
+  // Max weight only makes sense for a single exercise
+  const mode: ChartMode = trackMode === "exercise" ? exerciseMode : "volume";
   const [pickerVisible, setPickerVisible] = useState(false);
   const [pickerSearch, setPickerSearch] = useState("");
   const [mgPickerVisible, setMgPickerVisible] = useState(false);
@@ -76,14 +79,17 @@ export default function ProgressScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      getExercisesWithData().then((exs) => {
-        setExercises(exs);
-        // Pick a default exercise for when the user switches to the
-        // Exercise tab, but don't force trackMode away from its default.
-        if (exs.length > 0) {
-          setSelectedExercise((prev) => prev ?? exs[0]);
-        }
-      });
+      getExercisesWithData()
+        .then((exs) => {
+          setExercises(exs);
+          // Pick a default exercise for when the user switches to the
+          // Exercise tab, but don't force trackMode away from its default.
+          // Falls back to it as well if the selected one was deleted.
+          setSelectedExercise(
+            (prev) => exs.find((e) => e.id === prev?.id) ?? exs[0] ?? null,
+          );
+        })
+        .catch(console.error);
       getAllTimeMuscleGroupVolumes()
         .then(setAllTimeMuscleVolumes)
         .catch(() => {});
@@ -93,42 +99,35 @@ export default function ProgressScreen() {
     }, []),
   );
 
-  // Reload when trackMode or selectedMuscleGroup changes
+  // Reload on focus and whenever the selection changes. `stale` drops a slower
+  // earlier query that would otherwise overwrite the newer selection's data.
+  const selectedExerciseId = selectedExercise?.id;
   useFocusEffect(
     useCallback(() => {
-      if (trackMode === "muscle_group") {
-        getMuscleGroupProgress(selectedMuscleGroup).then(setProgress);
-      } else if (trackMode === "total") {
-        getAllVolumeProgress().then(setProgress);
-      }
-    }, [trackMode, selectedMuscleGroup, setProgress]),
+      let stale = false;
+      const query =
+        trackMode === "total"
+          ? getAllVolumeProgress()
+          : trackMode === "muscle_group"
+            ? getMuscleGroupProgress(selectedMuscleGroup)
+            : selectedExerciseId !== undefined
+              ? getExerciseProgress(selectedExerciseId)
+              : Promise.resolve([]);
+      query
+        .then((points) => {
+          if (!stale) setProgress(points);
+        })
+        .catch(console.error);
+      return () => {
+        stale = true;
+      };
+    }, [trackMode, selectedMuscleGroup, selectedExerciseId, setProgress]),
   );
 
-  async function selectExercise(ex: Exercise) {
+  function selectExercise(ex: Exercise) {
     setSelectedExercise(ex);
-    const pts = await getExerciseProgress(ex.id);
-    setProgress(pts);
     setPickerVisible(false);
     setTrackMode("exercise");
-  }
-
-  async function handleTrackModeChange(m: TrackMode) {
-    setTrackMode(m);
-    if (m === "exercise") {
-      if (selectedExercise) {
-        const pts = await getExerciseProgress(selectedExercise.id);
-        setProgress(pts);
-      }
-      // weight chart makes sense for exercise
-    } else if (m === "muscle_group") {
-      setMode("volume");
-      const pts = await getMuscleGroupProgress(selectedMuscleGroup);
-      setProgress(pts);
-    } else {
-      setMode("volume");
-      const pts = await getAllVolumeProgress();
-      setProgress(pts);
-    }
   }
 
   const chartData = progress.map((p) => {
@@ -323,7 +322,7 @@ export default function ProgressScreen() {
               styles.modeBtn,
               trackMode === key && { backgroundColor: Colors.accent },
             ]}
-            onPress={() => handleTrackModeChange(key)}
+            onPress={() => setTrackMode(key)}
           >
             <Text
               style={[
@@ -478,7 +477,7 @@ export default function ProgressScreen() {
                     styles.modeBtn,
                     mode === m && { backgroundColor: Colors.accent },
                   ]}
-                  onPress={() => setMode(m)}
+                  onPress={() => setExerciseMode(m)}
                 >
                   <Text
                     style={[

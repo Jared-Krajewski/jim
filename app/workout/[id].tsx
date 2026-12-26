@@ -16,6 +16,7 @@ import {
   updateTemplate,
   updateTemplateExercise,
 } from "@/src/db/database";
+import { LBS_PER_KG, parseDecimal } from "@/src/units";
 import { useUnit } from "@/src/UnitContext";
 import { useActiveWorkout } from "@/src/WorkoutContext";
 import { Ionicons } from "@expo/vector-icons";
@@ -53,8 +54,8 @@ export default function EditTemplateScreen() {
     if (weight <= 0) return "";
     if (storedUnit === unit) return `${weight}${unit}`;
     if (storedUnit === "lbs" && unit === "kg")
-      return `${Math.round((weight / 2.20462) * 10) / 10}kg`;
-    return `${Math.round(weight * 2.20462 * 10) / 10}lbs`;
+      return `${Math.round((weight / LBS_PER_KG) * 10) / 10}kg`;
+    return `${Math.round(weight * LBS_PER_KG * 10) / 10}lbs`;
   }
 
   const [template, setTemplate] = useState<WorkoutTemplate | null>(null);
@@ -104,6 +105,24 @@ export default function EditTemplateScreen() {
   const itemRefs = React.useRef<(View | null)[]>([]);
   const itemAbsoluteY = React.useRef<{ y: number; height: number }[]>([]);
   const isDraggingRef = React.useRef(false);
+  const panGrantedRef = React.useRef(false);
+
+  function resetDrag() {
+    dragYAnim.setValue(0);
+    isDraggingRef.current = false;
+    panGrantedRef.current = false;
+    draggingIdxRef.current = -1;
+    hoverIdxRef.current = -1;
+    setDraggingIdx(-1);
+    setHoverIdx(-1);
+  }
+
+  // The PanResponder only takes over once the finger moves. If the handle is
+  // released before that, nothing else ends the drag, and it would hijack the
+  // next touch on the screen.
+  function cancelUnmovedDrag() {
+    if (isDraggingRef.current && !panGrantedRef.current) resetDrag();
+  }
 
   function startDrag(idx: number, pageY: number) {
     teRef.current.forEach((_, i) => {
@@ -117,6 +136,7 @@ export default function EditTemplateScreen() {
     draggingIdxRef.current = idx;
     hoverIdxRef.current = idx;
     isDraggingRef.current = true;
+    panGrantedRef.current = false;
     dragYAnim.setValue(0);
     setDraggingIdx(idx);
     setHoverIdx(idx);
@@ -132,6 +152,9 @@ export default function EditTemplateScreen() {
       onStartShouldSetPanResponderCapture: () => false,
       onMoveShouldSetPanResponder: () => false,
       onMoveShouldSetPanResponderCapture: () => isDraggingRef.current,
+      onPanResponderGrant: () => {
+        panGrantedRef.current = true;
+      },
       onPanResponderMove: (e) => {
         if (!isDraggingRef.current) return;
         const dy = e.nativeEvent.pageY - dragStartAbsY.current;
@@ -167,21 +190,9 @@ export default function EditTemplateScreen() {
             console.error,
           );
         }
-        dragYAnim.setValue(0);
-        isDraggingRef.current = false;
-        draggingIdxRef.current = -1;
-        hoverIdxRef.current = -1;
-        setDraggingIdx(-1);
-        setHoverIdx(-1);
+        resetDrag();
       },
-      onPanResponderTerminate: () => {
-        dragYAnim.setValue(0);
-        isDraggingRef.current = false;
-        draggingIdxRef.current = -1;
-        hoverIdxRef.current = -1;
-        setDraggingIdx(-1);
-        setHoverIdx(-1);
-      },
+      onPanResponderTerminate: resetDrag,
     }),
   );
 
@@ -259,7 +270,7 @@ export default function EditTemplateScreen() {
         name,
         newExMuscle,
         "",
-        parseFloat(newExWeight) || 0,
+        parseDecimal(newExWeight),
         unit,
         parseInt(newExReps, 10) || 10,
       );
@@ -313,8 +324,8 @@ export default function EditTemplateScreen() {
     if (te.default_weight > 0 && storedUnit !== unit) {
       w =
         storedUnit === "lbs" && unit === "kg"
-          ? Math.round((w / 2.20462) * 10) / 10
-          : Math.round(w * 2.20462 * 10) / 10;
+          ? Math.round((w / LBS_PER_KG) * 10) / 10
+          : Math.round(w * LBS_PER_KG * 10) / 10;
     }
     setEditWeight(te.default_weight > 0 ? String(w) : "0");
     setEditUnit(unit);
@@ -326,7 +337,7 @@ export default function EditTemplateScreen() {
       editingTE.id,
       Number(editSets) || 1,
       Number(editReps) || 1,
-      parseFloat(editWeight) || 0,
+      parseDecimal(editWeight),
       editUnit,
     );
     setEditingTE(null);
@@ -351,6 +362,9 @@ export default function EditTemplateScreen() {
               ? "Create Template"
               : (template?.name ?? "Edit Template"),
           headerBackTitle: "Back",
+          // Swiping back would skip both Create and Cancel and leave an
+          // unnamed template behind.
+          gestureEnabled: isNew !== "1",
           headerLeft:
             isNew === "1"
               ? () => (
@@ -525,6 +539,7 @@ export default function EditTemplateScreen() {
                           onLongPress={(event) =>
                             startDrag(idx, event.nativeEvent.pageY)
                           }
+                          onPressOut={cancelUnmovedDrag}
                           delayLongPress={200}
                           activeOpacity={0.6}
                           hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
@@ -644,12 +659,21 @@ export default function EditTemplateScreen() {
       </View>
 
       {/* Sets/Reps edit modal */}
-      <Modal visible={!!editingTE} transparent animationType="fade">
+      <Modal
+        visible={!!editingTE}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setEditingTE(null)}
+      >
         <TouchableOpacity
           style={styles.overlay}
           onPress={() => setEditingTE(null)}
         >
-          <View style={[styles.setsModal, { backgroundColor: theme.card }]}>
+          {/* Claims touches so tapping inside the card doesn't close it */}
+          <View
+            style={[styles.setsModal, { backgroundColor: theme.card }]}
+            onStartShouldSetResponder={() => true}
+          >
             <Text style={[styles.setsModalTitle, { color: theme.text }]}>
               Sets, Reps &amp; Weight
             </Text>

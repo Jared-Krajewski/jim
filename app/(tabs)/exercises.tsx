@@ -8,6 +8,7 @@ import {
   getExercises,
   updateExercise,
 } from "@/src/db/database";
+import { LBS_PER_KG, parseDecimal } from "@/src/units";
 import { useUnit } from "@/src/UnitContext";
 import { Ionicons } from "@expo/vector-icons";
 import { useFocusEffect } from "expo-router";
@@ -32,9 +33,9 @@ function convertWeightDisplay(
   if (weight <= 0) return "";
   if (storedUnit === displayUnit) return String(weight);
   if (storedUnit === "lbs" && displayUnit === "kg")
-    return String(Math.round((weight / 2.20462) * 10) / 10);
+    return String(Math.round((weight / LBS_PER_KG) * 10) / 10);
   if (storedUnit === "kg" && displayUnit === "lbs")
-    return String(Math.round(weight * 2.20462 * 10) / 10);
+    return String(Math.round(weight * LBS_PER_KG * 10) / 10);
   return String(weight);
 }
 
@@ -105,7 +106,7 @@ export default function ExercisesScreen() {
   async function save() {
     const name = formName.trim();
     if (!name) return;
-    const dw = parseFloat(formDefaultWeight) || 0;
+    const dw = parseDecimal(formDefaultWeight);
     const dr = parseInt(formDefaultReps, 10) || 10;
     if (editing) {
       await updateExercise(
@@ -134,7 +135,7 @@ export default function ExercisesScreen() {
   function confirmDelete(ex: Exercise) {
     Alert.alert(
       "Delete Exercise",
-      `Delete "${ex.name}"? This cannot be undone.`,
+      `Delete "${ex.name}"? It's also removed from your templates and workout history. This cannot be undone.`,
       [
         { text: "Cancel", style: "cancel" },
         {
@@ -305,6 +306,7 @@ export default function ExercisesScreen() {
         visible={modalVisible}
         animationType="slide"
         presentationStyle="pageSheet"
+        onRequestClose={() => setModalVisible(false)}
       >
         <View
           style={[styles.modalContainer, { backgroundColor: theme.background }]}

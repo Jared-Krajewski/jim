@@ -8,7 +8,9 @@ import { MUSCLE_GROUPS } from "@/constants/MuscleGroups";
 import {
   Exercise,
   SessionSet,
+  addExerciseToSession,
   addSet,
+  addTemplateSets,
   MAX_WORKOUT_SECONDS,
   completeSession,
   createExercise,
@@ -20,18 +22,28 @@ import {
   getSessionSets,
   getTemplate,
   getTemplateExercises,
+  parseExerciseOrder,
   setExerciseSetsCompleted,
   updateSet,
   WorkoutSession,
 } from "@/src/db/database";
 import { localDateString } from "@/src/dates";
 import { useTimer } from "@/src/TimerContext";
+import { LBS_PER_KG, parseDecimal, toLbs } from "@/src/units";
 import { useUnit } from "@/src/UnitContext";
 import { useActiveWorkout } from "@/src/WorkoutContext";
 import { Ionicons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
 import { useRouter } from "expo-router";
-import React, { useEffect, useEffectEvent, useRef, useState } from "react";
+import React, {
+  memo,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Alert,
   Animated,
@@ -292,6 +304,58 @@ function WorkoutTimer({ theme }: { theme: (typeof Colors)["light"] }) {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
+// Elapsed-time clock
+// ──────────────────────────────────────────────────────────────────────────────
+
+function formatElapsed(s: number) {
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0)
+    return `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+  return `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+}
+
+/** Owns its own tick so the rest of the screen doesn't re-render every second. */
+function WorkoutClock({
+  startedAtMs,
+  color,
+  onMaxReached,
+}: {
+  startedAtMs: number;
+  color: string;
+  onMaxReached: () => void;
+}) {
+  const secondsSinceStart = () =>
+    Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000));
+  const [elapsedSec, setElapsedSec] = useState(secondsSinceStart);
+
+  const onTick = useEffectEvent(() => {
+    const sec = secondsSinceStart();
+    setElapsedSec(sec);
+    return sec;
+  });
+  const onMax = useEffectEvent(onMaxReached);
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      // Auto-end at the max duration to prevent forgotten sessions
+      if (onTick() >= MAX_WORKOUT_SECONDS) {
+        clearInterval(id);
+        onMax();
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [startedAtMs]);
+
+  return (
+    <Text style={{ fontSize: 13, fontWeight: "600", color }}>
+      {formatElapsed(elapsedSec)}
+    </Text>
+  );
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
 // Main component
 // ──────────────────────────────────────────────────────────────────────────────
 
@@ -306,7 +370,7 @@ export default function ActiveWorkoutScreen({
 }: Props) {
   const colorScheme = useColorScheme();
   const theme = Colors[colorScheme ?? "light"];
-  const styles = makeStyles(theme);
+  const styles = useMemo(() => makeStyles(theme), [theme]);
   const router = useRouter();
   const { unit } = useUnit();
   const {
@@ -320,15 +384,15 @@ export default function ActiveWorkoutScreen({
   const [sessionId, setSessionId] = useState<number | null>(null);
   const [sessionName, setSessionName] = useState("");
   const [groups, setGroups] = useState<ExerciseGroup[]>([]);
-  const [elapsedSec, setElapsedSec] = useState(0);
-  // Set when the session is created/resumed, before the elapsed timer starts
-  const startRef = useRef(0);
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Set once the session and its sets have loaded
+  const [startedAtMs, setStartedAtMs] = useState<number | null>(null);
 
   // Add-exercise picker state
   const [pickerVisible, setPickerVisible] = useState(false);
   const [allExercises, setAllExercises] = useState<Exercise[]>([]);
   const [pickerSearch, setPickerSearch] = useState("");
+  // Blocks a double-tap from adding twice while the picker is closing
+  const addingRef = useRef(false);
 
   // Create-new-exercise form — rendered inside the picker modal (avoids iOS modal stacking)
   const [pickerView, setPickerView] = useState<"list" | "create">("list");
@@ -363,6 +427,24 @@ export default function ActiveWorkoutScreen({
   const listScrollRef = useRef<ScrollView>(null);
   const itemAbsoluteY = useRef<{ y: number; height: number }[]>([]);
   const isDraggingRef = useRef(false);
+  const panGrantedRef = useRef(false);
+
+  function resetDrag() {
+    dragYAnim.setValue(0);
+    isDraggingRef.current = false;
+    panGrantedRef.current = false;
+    draggingIdxRef.current = -1;
+    hoverIdxRef.current = -1;
+    setDraggingIdx(-1);
+    setHoverIdx(-1);
+  }
+
+  // The PanResponder only takes over once the finger moves. If the handle is
+  // released before that, nothing else ends the drag, and it would hijack the
+  // next touch on the screen (such as a tap on Add Exercise).
+  function cancelUnmovedDrag() {
+    if (isDraggingRef.current && !panGrantedRef.current) resetDrag();
+  }
 
   function startDrag(idx: number, pageY: number) {
     // Measure only active (non-done) group items
@@ -383,6 +465,7 @@ export default function ActiveWorkoutScreen({
     draggingIdxRef.current = idx;
     hoverIdxRef.current = idx;
     isDraggingRef.current = true;
+    panGrantedRef.current = false;
     dragYAnim.setValue(0);
     setDraggingIdx(idx);
     setHoverIdx(idx);
@@ -395,6 +478,9 @@ export default function ActiveWorkoutScreen({
       onStartShouldSetPanResponderCapture: () => false,
       onMoveShouldSetPanResponder: () => false,
       onMoveShouldSetPanResponderCapture: () => isDraggingRef.current,
+      onPanResponderGrant: () => {
+        panGrantedRef.current = true;
+      },
       onPanResponderMove: (e) => {
         if (!isDraggingRef.current) return;
         const dy = e.nativeEvent.pageY - dragStartAbsY.current;
@@ -437,21 +523,9 @@ export default function ActiveWorkoutScreen({
           setGroups(newGroups);
           setExerciseOrder(newGroups.map((g) => g.exercise.id));
         }
-        dragYAnim.setValue(0);
-        isDraggingRef.current = false;
-        draggingIdxRef.current = -1;
-        hoverIdxRef.current = -1;
-        setDraggingIdx(-1);
-        setHoverIdx(-1);
+        resetDrag();
       },
-      onPanResponderTerminate: () => {
-        dragYAnim.setValue(0);
-        isDraggingRef.current = false;
-        draggingIdxRef.current = -1;
-        hoverIdxRef.current = -1;
-        setDraggingIdx(-1);
-        setHoverIdx(-1);
-      },
+      onPanResponderTerminate: resetDrag,
     }),
   );
 
@@ -461,14 +535,16 @@ export default function ActiveWorkoutScreen({
     const sid = session.id;
     setSessionId(sid);
     setSessionName(session.name);
-    setActiveWorkout({ sessionId: sid, sessionName: session.name });
-    await loadSets(sid, true);
-    // Restore elapsed time from when the session started.
-    const elapsedMs = Date.now() - session.started_at * 1000;
-    startRef.current = Date.now() - Math.max(0, elapsedMs);
-    timerRef.current = setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - startRef.current) / 1000));
-    }, 1000);
+    const savedOrder = parseExerciseOrder(session);
+    setActiveWorkout({ sessionId: sid, sessionName: session.name }, savedOrder);
+    // The in-memory order can be newer than the saved one if it was only just
+    // changed. It's empty when this screen opens before the app has restored it.
+    await loadSets(
+      sid,
+      true,
+      exerciseOrder.length > 0 ? exerciseOrder : savedOrder,
+    );
+    setStartedAtMs(session.started_at * 1000);
   }
 
   async function initSession() {
@@ -487,23 +563,10 @@ export default function ActiveWorkoutScreen({
       const templateExs = await getTemplateExercises(templateId);
       // Set exercise order to match template sort order
       setExerciseOrder(templateExs.map((te) => te.exercise_id));
-      for (const te of templateExs) {
-        await addSet(
-          id,
-          te.exercise_id,
-          1,
-          te.default_reps,
-          te.default_weight ?? 0,
-        );
-      }
+      await addTemplateSets(id, templateExs);
     }
     await loadSets(id, true);
-
-    // Start timer
-    startRef.current = Date.now();
-    timerRef.current = setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - startRef.current) / 1000));
-    }, 1000);
+    setStartedAtMs(Date.now());
   }
 
   async function loadSets(
@@ -543,63 +606,78 @@ export default function ActiveWorkoutScreen({
     ),
   );
 
-  const autoEndSession = useEffectEvent(async (sid: number) => {
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-    await completeSession(sid).catch(console.error);
-    setActiveWorkout(null);
-    router.replace("/(tabs)/workouts");
+  const onStartFailed = useEffectEvent((e: unknown) => {
+    console.error(e);
+    Alert.alert("Couldn't open workout", "Please try again.");
+    router.back();
   });
 
   // Initialize session on mount
   useEffect(() => {
-    startSession();
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-    };
+    startSession().catch(onStartFailed);
   }, []);
 
-  // Auto-end workout at the max duration to prevent forgotten sessions
-  useEffect(() => {
-    if (elapsedSec >= MAX_WORKOUT_SECONDS && sessionId) {
-      autoEndSession(sessionId);
-    }
-  }, [elapsedSec, sessionId]);
+  /** Clears the active workout and returns to the Workouts tab. dismissTo pops
+   *  back to the existing tabs; replace would stack a second copy of them. */
+  function leaveWorkout() {
+    setActiveWorkout(null);
+    router.dismissTo("/(tabs)/workouts");
+  }
+
+  async function autoEndSession() {
+    if (sessionId) await completeSession(sessionId).catch(console.error);
+    leaveWorkout();
+  }
 
   // ── Set operations ──────────────────────────────────────────────────────────
 
   async function handleAddSet(exerciseId: number) {
     if (!sessionId) return;
-    const group = groups.find((g) => g.exercise.id === exerciseId);
-    const setNumber = (group?.sets.length ?? 0) + 1;
     // Copy last set's weight/reps as default
-    const last = group?.sets[group.sets.length - 1];
-    await addSet(
-      sessionId,
-      exerciseId,
-      setNumber,
-      last?.reps ?? 10,
-      last?.weight ?? 0,
-    );
+    const last = groups.find((g) => g.exercise.id === exerciseId)?.sets.at(-1);
+    await addSet(sessionId, exerciseId, last?.reps ?? 10, last?.weight ?? 0);
     await loadSets();
   }
 
-  async function handleUpdateSet(id: number, reps: number, weight: number) {
-    await updateSet(id, reps, weight);
-    await loadSets();
-  }
+  // Called on every keystroke rather than on blur: tapping Done or Finish
+  // unmounts a focused input without a blur event, which lost the edit.
+  const handleUpdateSet = useCallback(
+    (id: number, reps: number, weight: number) => {
+      setGroups((prev) =>
+        prev.map((g) =>
+          g.sets.some((s) => s.id === id)
+            ? {
+                ...g,
+                sets: g.sets.map((s) =>
+                  s.id === id ? { ...s, reps, weight } : s,
+                ),
+              }
+            : g,
+        ),
+      );
+      updateSet(id, reps, weight).catch(console.error);
+    },
+    [],
+  );
 
-  async function handleDeleteSet(id: number) {
+  const handleDeleteSet = useCallback(async (id: number) => {
     await deleteSet(id);
-    await loadSets();
-  }
+    setGroups((prev) =>
+      prev
+        .map((g) =>
+          g.sets.some((s) => s.id === id)
+            ? { ...g, sets: g.sets.filter((s) => s.id !== id) }
+            : g,
+        )
+        .filter((g) => g.sets.length > 0),
+    );
+  }, []);
 
   // ── Add exercise to session ─────────────────────────────────────────────────
 
   async function openPicker() {
     const exs = await getExercises();
+    addingRef.current = false;
     setAllExercises(exs);
     setPickerSearch("");
     setPickerMuscleFilter(null);
@@ -623,19 +701,50 @@ export default function ActiveWorkoutScreen({
     return newOrder;
   }
 
-  async function addExerciseThenSet(exercise: Exercise) {
-    if (!sessionId) return;
-    const newOrder = moveNewExerciseToFront(exercise.id);
-    await addSet(
+  /** Adds an exercise at the top of the active list. `weight` is in lbs. */
+  async function addToWorkout(
+    exerciseId: number,
+    reps: number,
+    weight: number,
+  ) {
+    if (!sessionId) throw new Error("Workout hasn't loaded yet");
+    // Already in the workout: this adds a set, so carry over the last one.
+    const last = groups.find((g) => g.exercise.id === exerciseId)?.sets.at(-1);
+    await addExerciseToSession(
       sessionId,
-      exercise.id,
-      1,
-      exercise.default_reps ?? 10,
-      exercise.default_weight ?? 0,
+      exerciseId,
+      last?.reps ?? reps,
+      last?.weight ?? weight,
     );
+    // Reopen it if it was marked done. Otherwise it stays in the Completed
+    // section and looks like it was never added.
+    setFinishedExerciseIds((prev) => {
+      if (!prev.has(exerciseId)) return prev;
+      const next = new Set(prev);
+      next.delete(exerciseId);
+      return next;
+    });
+    const newOrder = moveNewExerciseToFront(exerciseId);
+    setPickerView("list");
     setPickerVisible(false);
     await loadSets(undefined, false, newOrder);
     listScrollRef.current?.scrollTo({ y: 0, animated: true });
+  }
+
+  async function handlePickExercise(exercise: Exercise) {
+    if (addingRef.current) return;
+    addingRef.current = true;
+    try {
+      await addToWorkout(
+        exercise.id,
+        exercise.default_reps ?? 10,
+        toLbs(exercise.default_weight ?? 0, exercise.default_unit),
+      );
+    } catch (e) {
+      console.error(e);
+      addingRef.current = false;
+      Alert.alert("Couldn't add exercise", "Please try again.");
+    }
   }
 
   async function handleCreateNewExercise() {
@@ -644,36 +753,22 @@ export default function ActiveWorkoutScreen({
       Alert.alert("Name required", "Please give this exercise a name.");
       return;
     }
+    const reps = parseInt(newExReps, 10) || 10;
+    const weight = parseDecimal(newExWeight);
     setNewExSaving(true);
     try {
       const exId = await createExercise(
         name,
         newExMuscle,
         "",
-        parseFloat(newExWeight) || 0,
+        weight,
         unit,
-        parseInt(newExReps, 10) || 10,
+        reps,
       );
-      let newOrder: number[] | undefined;
-      if (sessionId) {
-        newOrder = moveNewExerciseToFront(exId);
-        await addSet(
-          sessionId,
-          exId,
-          1,
-          parseInt(newExReps, 10) || 10,
-          parseFloat(newExWeight) || 0,
-        );
-      }
-      setPickerView("list");
-      setPickerVisible(false);
-      await loadSets(undefined, false, newOrder);
-      listScrollRef.current?.scrollTo({ y: 0, animated: true });
-      // Refresh the all-exercises list for next time picker opens
-      const exs = await getExercises();
-      setAllExercises(exs);
+      await addToWorkout(exId, reps, toLbs(weight, unit));
     } catch (e) {
       console.error(e);
+      Alert.alert("Couldn't add exercise", "Please try again.");
     } finally {
       setNewExSaving(false);
     }
@@ -692,21 +787,15 @@ export default function ActiveWorkoutScreen({
           text: "Discard",
           style: "destructive",
           onPress: async () => {
-            if (sessionId) {
-              await deleteSession(sessionId);
-            }
-            if (timerRef.current) clearInterval(timerRef.current);
-            setActiveWorkout(null);
-            router.replace("/(tabs)/workouts");
+            if (sessionId) await deleteSession(sessionId);
+            leaveWorkout();
           },
         },
         {
           text: "Finish",
           onPress: async () => {
             if (sessionId) await completeSession(sessionId);
-            if (timerRef.current) clearInterval(timerRef.current);
-            setActiveWorkout(null);
-            router.replace("/(tabs)/workouts");
+            leaveWorkout();
           },
         },
       ],
@@ -767,17 +856,6 @@ export default function ActiveWorkoutScreen({
     }
   }
 
-  // ── Format timer ────────────────────────────────────────────────────────────
-
-  function formatTime(s: number) {
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const sec = s % 60;
-    if (h > 0)
-      return `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
-    return `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
-  }
-
   // ── Filtered picker ─────────────────────────────────────────────────────────
 
   const filteredPicker = allExercises.filter((e) => {
@@ -816,9 +894,13 @@ export default function ActiveWorkoutScreen({
             {sessionName}
           </Text>
           {/* in progress workout timer */}
-          <Text style={[styles.headerTimer, { color: theme.textSecondary }]}>
-            {formatTime(elapsedSec)}
-          </Text>
+          {startedAtMs !== null && (
+            <WorkoutClock
+              startedAtMs={startedAtMs}
+              color={theme.textSecondary}
+              onMaxReached={autoEndSession}
+            />
+          )}
         </View>
         <TouchableOpacity
           style={[styles.finishBtn, { backgroundColor: Colors.success }]}
@@ -844,7 +926,7 @@ export default function ActiveWorkoutScreen({
                 color={theme.textMuted}
               />
               <Text style={[styles.emptyStateText, { color: theme.textMuted }]}>
-                {templateId
+                {startedAtMs === null
                   ? "Loading exercises…"
                   : 'Tap "Add Exercise" to begin'}
               </Text>
@@ -889,6 +971,7 @@ export default function ActiveWorkoutScreen({
                     isDragging={isDragging}
                     hoverIndicator={hoverIndicator}
                     onDragStart={(pageY) => startDrag(idx, pageY)}
+                    onDragHandleRelease={cancelUnmovedDrag}
                     onAddSet={() => handleAddSet(group.exercise.id)}
                     onUpdateSet={handleUpdateSet}
                     onDeleteSet={handleDeleteSet}
@@ -930,6 +1013,7 @@ export default function ActiveWorkoutScreen({
         <TouchableOpacity
           style={[styles.addExBtn, { borderColor: Colors.accent }]}
           onPress={openPicker}
+          disabled={startedAtMs === null}
         >
           <Ionicons name="add-circle" size={20} color={theme.textSecondary} />
           <Text style={[styles.addExText, { color: theme.textSecondary }]}>
@@ -1122,7 +1206,7 @@ export default function ActiveWorkoutScreen({
                       styles.pickerItem,
                       { borderBottomColor: theme.border },
                     ]}
-                    onPress={() => addExerciseThenSet(item)}
+                    onPress={() => handlePickExercise(item)}
                   >
                     <View style={{ flex: 1 }}>
                       <Text
@@ -1338,6 +1422,7 @@ type GroupCardProps = {
   isDragging: boolean;
   hoverIndicator: "top" | "bottom" | null;
   onDragStart: (pageY: number) => void;
+  onDragHandleRelease: () => void;
   onAddSet: () => void;
   onUpdateSet: (id: number, reps: number, weight: number) => void;
   onDeleteSet: (id: number) => void;
@@ -1354,6 +1439,7 @@ function ExerciseGroupCard({
   isDragging,
   hoverIndicator,
   onDragStart,
+  onDragHandleRelease,
   onAddSet,
   onUpdateSet,
   onDeleteSet,
@@ -1388,6 +1474,7 @@ function ExerciseGroupCard({
       <View style={styles.cardTopRow}>
         <TouchableOpacity
           onLongPress={(e) => onDragStart(e.nativeEvent.pageY)}
+          onPressOut={onDragHandleRelease}
           delayLongPress={200}
           activeOpacity={0.6}
           style={styles.dragHandleBtn}
@@ -1473,10 +1560,11 @@ function ExerciseGroupCard({
           </View>
 
           {/* Sets */}
-          {group.sets.map((set) => (
+          {group.sets.map((set, i) => (
             <SetRow
               key={`${set.id}-${unit}`}
               set={set}
+              position={i + 1}
               theme={theme}
               styles={styles}
               unit={unit}
@@ -1551,6 +1639,8 @@ function CompletedExerciseCard({
 
 type SetRowProps = {
   set: SessionSet;
+  /** 1-based position, so numbering has no gaps after a set is deleted */
+  position: number;
   theme: (typeof Colors)["light"];
   styles: ReturnType<typeof makeStyles>;
   unit: string;
@@ -1558,24 +1648,35 @@ type SetRowProps = {
   onDelete: (id: number) => void;
 };
 
-function SetRow({ set, theme, styles, unit, onUpdate, onDelete }: SetRowProps) {
+const SetRow = memo(function SetRow({
+  set,
+  position,
+  theme,
+  styles,
+  unit,
+  onUpdate,
+  onDelete,
+}: SetRowProps) {
   const [reps, setReps] = useState(set.reps > 0 ? String(set.reps) : "");
   // Stored weights are always in lbs; convert for display when unit is kg
   const storedToDisplay = (lbs: number) =>
-    unit === "kg" ? String(Math.round((lbs / 2.20462) * 10) / 10) : String(lbs);
+    unit === "kg" ? String(Math.round((lbs / LBS_PER_KG) * 10) / 10) : String(lbs);
   const [weight, setWeight] = useState(
     set.weight > 0 ? storedToDisplay(set.weight) : "",
   );
 
-  function commit() {
-    const r = Number(reps) || 0;
-    const rawW = Number(weight) || 0;
-    // Convert input back to lbs for storage
-    const wInLbs =
-      unit === "kg" ? Math.round(rawW * 2.20462 * 100) / 100 : rawW;
-    if (r !== set.reps || Math.abs(wInLbs - set.weight) > 0.01) {
-      onUpdate(set.id, r, wInLbs);
-    }
+  // Each field saves only its own value, so editing reps can't nudge a weight
+  // that was rounded for display in kg.
+  function handleRepsChange(text: string) {
+    setReps(text);
+    const r = parseInt(text, 10) || 0;
+    if (r !== set.reps) onUpdate(set.id, r, set.weight);
+  }
+
+  function handleWeightChange(text: string) {
+    setWeight(text);
+    const lbs = toLbs(parseDecimal(text), unit);
+    if (lbs !== set.weight) onUpdate(set.id, set.reps, lbs);
   }
 
   return (
@@ -1587,7 +1688,7 @@ function SetRow({ set, theme, styles, unit, onUpdate, onDelete }: SetRowProps) {
         ]}
       >
         <Text style={[styles.setNum, { color: theme.badgeText }]}>
-          {set.set_number}
+          {position}
         </Text>
       </View>
       <TextInput
@@ -1600,8 +1701,7 @@ function SetRow({ set, theme, styles, unit, onUpdate, onDelete }: SetRowProps) {
           },
         ]}
         value={reps}
-        onChangeText={setReps}
-        onBlur={commit}
+        onChangeText={handleRepsChange}
         keyboardType="number-pad"
         placeholder="—"
         placeholderTextColor={theme.textMuted}
@@ -1618,8 +1718,7 @@ function SetRow({ set, theme, styles, unit, onUpdate, onDelete }: SetRowProps) {
           },
         ]}
         value={weight}
-        onChangeText={setWeight}
-        onBlur={commit}
+        onChangeText={handleWeightChange}
         keyboardType="decimal-pad"
         placeholder="—"
         placeholderTextColor={theme.textMuted}
@@ -1639,7 +1738,7 @@ function SetRow({ set, theme, styles, unit, onUpdate, onDelete }: SetRowProps) {
       </TouchableOpacity>
     </View>
   );
-}
+});
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Styles
@@ -1659,7 +1758,6 @@ function makeStyles(theme: (typeof Colors)["light"]) {
     headerBtn: { padding: 6 },
     headerCenter: { flex: 1, alignItems: "center" },
     headerName: { fontSize: 16, fontWeight: "700" },
-    headerTimer: { fontSize: 13, fontWeight: "600" },
     finishBtn: { borderRadius: 10, paddingHorizontal: 16, paddingVertical: 8 },
     finishBtnText: { color: "#fff", fontWeight: "700", fontSize: 14 },
     listContent: { padding: 12, paddingBottom: 80 },
