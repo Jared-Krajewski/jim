@@ -24,6 +24,12 @@ import {
   updateLiveActivity,
 } from "./liveTimer";
 
+/** How long a finished timer stays on the lock screen, ready to be restarted. */
+const FINISHED_ACTIVITY_MS = 5 * 60_000;
+
+/** How many times, a second apart, to look for a late lock screen change. */
+const RECHECKS_AFTER_OPENING = 8;
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 export interface TimerContextValue {
@@ -63,12 +69,18 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
   const selectedRef = useRef(90);
   const isRunningRef = useRef(false);
   const endTimeRef = useRef<number | null>(null);
+  // Duration of the current countdown. selectedRef can change while it runs.
+  const runningTotalRef = useRef(90);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const appStateRef = useRef(AppState.currentState);
+  // False until the first sync with the Live Activity
+  const hasSyncedRef = useRef(false);
   const handleDoneRef = useRef<(silent?: boolean) => void>(() => {});
-  // Tracks a pending 5-minute timeout that ends the Live Activity after a
+  // Tracks the pending timeout that ends the Live Activity a while after a
   // timer completes, so the Dynamic Island / lock-screen widget clears itself.
   const endActivityTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Pending recheckLiveActivity call
+  const recheckTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // expo-audio player — loaded once on mount
   // We import dynamically so a missing package doesn't crash on web/android.
@@ -111,6 +123,7 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
       active = false;
       if (intervalRef.current) clearInterval(intervalRef.current);
       if (endActivityTimeoutRef.current) clearTimeout(endActivityTimeoutRef.current);
+      if (recheckTimeoutRef.current) clearTimeout(recheckTimeoutRef.current);
       playerRef.current?.remove();
     };
   }, []);
@@ -118,14 +131,21 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
   // ── Helpers ───────────────────────────────────────────────────────────────────
 
   /**
-   * Schedules endLiveActivity() to run after `delayMs` (default 5 minutes).
-   * Cancels any previously pending dismissal first, so calling this again
-   * (e.g. on a new timer) resets the countdown.
+   * Ends the Live Activity FINISHED_ACTIVITY_MS after the timer finished.
+   * Cancels any previously pending dismissal first.
    */
-  function scheduleActivityEnd(delayMs = 300_000) {
-    if (endActivityTimeoutRef.current) clearTimeout(endActivityTimeoutRef.current);
+  function scheduleActivityEnd(finishedAtMs: number) {
+    cancelActivityEnd();
+    const delayMs = finishedAtMs + FINISHED_ACTIVITY_MS - Date.now();
+    if (delayMs <= 0) {
+      endLiveActivity().catch(() => {});
+      return;
+    }
     endActivityTimeoutRef.current = setTimeout(() => {
       endActivityTimeoutRef.current = null;
+      // See the note in finishInBackground: the timer may have been restarted from
+      // the lock screen. syncWithLiveActivity schedules this again if needed.
+      if (AppState.currentState !== "active") return;
       endLiveActivity().catch(() => {});
     }, delayMs);
   }
@@ -164,30 +184,76 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
   }
 
   function startInterval() {
-    if (intervalRef.current) clearInterval(intervalRef.current);
+    stopInterval();
     intervalRef.current = setInterval(() => {
       if (!endTimeRef.current) return;
       const diff = Math.ceil((endTimeRef.current - Date.now()) / 1000);
-      if (diff <= 0) {
+      if (diff > 0) {
+        setRemaining(diff);
+        return;
+      }
+      if (AppState.currentState === "active") {
         handleDoneRef.current();
       } else {
-        setRemaining(diff);
+        stopInterval();
+        finishInBackground(endTimeRef.current);
       }
     }, 500);
   }
 
   /**
-   * Reads the Live Activity state and syncs the JS timer to it.
-   * Called whenever the app returns to the foreground.
+   * Finishes the timer while the app isn't open, unless it was changed from the
+   * lock screen. Tapping Reset there briefly wakes the suspended app and our
+   * interval with it. endTimeRef is out of date at that point, so finishing
+   * would stop the countdown the user just restarted. syncWithLiveActivity
+   * catches up once the app is opened.
+   */
+  function finishInBackground(endTimeMs: number) {
+    // Long overdue means we were suspended, and probably just woken by a button
+    if (Date.now() - endTimeMs > 2000) return;
+    getLiveActivityState()
+      .then((actState) => {
+        if (!actState?.isRunning || endTimeRef.current !== endTimeMs) return;
+        if (actState.endTimeMs - endTimeMs > 500) {
+          // Restarted from the lock screen: follow the new countdown
+          endTimeRef.current = actState.endTimeMs;
+          runningTotalRef.current = actState.totalSeconds;
+          startInterval();
+        } else {
+          handleDoneRef.current();
+        }
+      })
+      .catch(() => {});
+  }
+
+  function stopInterval() {
+    if (intervalRef.current) {
+      clearInterval(intervalRef.current);
+      intervalRef.current = null;
+    }
+  }
+
+  /**
+   * Reads the Live Activity state and syncs the JS timer to it. Called whenever
+   * the app opens, because the lock screen buttons can change the timer while
+   * the app isn't running.
    */
   function syncWithLiveActivity() {
+    const isLaunch = !hasSyncedRef.current;
+    hasSyncedRef.current = true;
+    // Hold everything that acts on the old end time until the real one is known
+    stopInterval();
+    cancelActivityEnd();
+
     getLiveActivityState().then((actState) => {
+      if (actState && isLaunch) {
+        // The app was closed while this timer was showing: pick it up again
+        selectedRef.current = actState.totalSeconds;
+        _setSelected(actState.totalSeconds);
+      }
+
       if (actState && !actState.isRunning) {
-        // ── Timer was stopped from the lock screen ─────────────────────────
-        if (intervalRef.current) {
-          clearInterval(intervalRef.current);
-          intervalRef.current = null;
-        }
+        // ── Timer was stopped from the lock screen, or had already finished ──
         endTimeRef.current = null;
         setIsRunning(false);
         isRunningRef.current = false;
@@ -198,60 +264,86 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
         // Cancel any pending notification (user already stopped intentionally)
         Notifications.cancelAllScheduledNotificationsAsync().catch(() => {});
         Notifications.dismissAllNotificationsAsync().catch(() => {});
-        // Start 5-min dismissal clock if not already running
-        if (endActivityTimeoutRef.current === null) {
-          scheduleActivityEnd();
-        }
-      } else if (actState && actState.isRunning) {
-        // ── Timer is (still) running — may have been reset from lock screen ──
-        const diff = Math.ceil((actState.endTimeMs - Date.now()) / 1000);
-        if (diff <= 0) {
-          // Expired while we were backgrounded — notification already fired
-          handleDoneRef.current(true);
-        } else {
-          endTimeRef.current = actState.endTimeMs;
-          setRemaining(diff);
-          setIsRunning(true);
-          isRunningRef.current = true;
-          // Reschedule notification in case end-time changed (e.g. after Reset)
-          Notifications.cancelAllScheduledNotificationsAsync()
-            .then(() => scheduleNotification(actState.endTimeMs))
-            .catch(() => {});
-          if (!intervalRef.current) {
-            startInterval();
-          }
-        }
-      } else if (endTimeRef.current !== null) {
-        // ── No live activity — fall back to our local end-time ref ────────────
-        const diff = Math.ceil((endTimeRef.current - Date.now()) / 1000);
-        if (diff <= 0) {
-          handleDoneRef.current(true);
-        } else {
-          setRemaining(diff);
-          if (!intervalRef.current) startInterval();
-        }
+        scheduleActivityEnd(actState.endTimeMs);
+        return;
       }
+
+      if (actState) {
+        // ── Timer is (still) running — may have been reset from lock screen ──
+        endTimeRef.current = actState.endTimeMs;
+        runningTotalRef.current = actState.totalSeconds;
+      }
+      // With no live activity, fall back to our own end time
+      const endTimeMs = endTimeRef.current;
+      if (endTimeMs === null) return;
+
+      const diff = Math.ceil((endTimeMs - Date.now()) / 1000);
+      if (diff <= 0) {
+        // Expired while we were backgrounded — notification already fired
+        handleDoneRef.current(true);
+        return;
+      }
+      setRemaining(diff);
+      setIsRunning(true);
+      isRunningRef.current = true;
+      // Reschedule notification in case end-time changed (e.g. after Reset)
+      Notifications.cancelAllScheduledNotificationsAsync()
+        .then(() => scheduleNotification(endTimeMs))
+        .catch(() => {});
+      startInterval();
     });
   }
 
-  // Effect Event: always calls the latest syncWithLiveActivity without
-  // re-subscribing the AppState listener on every render.
-  const onReturnToForeground = useEffectEvent(() => syncWithLiveActivity());
+  /**
+   * iOS can take a few seconds to carry out a lock screen button. Opening the
+   * app right after tapping one syncs too early, so keep looking for a change.
+   */
+  function recheckLiveActivity(checksLeft = RECHECKS_AFTER_OPENING) {
+    cancelRecheck();
+    if (checksLeft <= 0) return;
+    const timeout = setTimeout(() => {
+      getLiveActivityState().then((actState) => {
+        // Cancelled while reading, e.g. the timer was started in the app
+        if (recheckTimeoutRef.current !== timeout) return;
+        const wasRestarted =
+          actState?.isRunning &&
+          actState.endTimeMs > Date.now() &&
+          Math.abs(actState.endTimeMs - (endTimeRef.current ?? 0)) > 500;
+        const wasStopped =
+          actState && !actState.isRunning && isRunningRef.current;
+        if (wasRestarted || wasStopped) syncWithLiveActivity();
+        recheckLiveActivity(checksLeft - 1);
+      });
+    }, 1000);
+    recheckTimeoutRef.current = timeout;
+  }
 
-  // ── AppState: sync with Live Activity when returning from background ──────────
+  function cancelRecheck() {
+    if (recheckTimeoutRef.current) {
+      clearTimeout(recheckTimeoutRef.current);
+      recheckTimeoutRef.current = null;
+    }
+  }
+
+  // Effect Events: always call the latest functions without re-subscribing the
+  // AppState listener on every render.
+  const onOpen = useEffectEvent(() => {
+    syncWithLiveActivity();
+    recheckLiveActivity();
+  });
+  const onLeaveForeground = useEffectEvent(cancelRecheck);
+
+  // ── Sync with the Live Activity whenever the app opens ───────────────────────
 
   useEffect(() => {
+    // Not when iOS launches us in the background to carry out a lock screen
+    // button: syncing then could undo what the button is about to do.
+    if (AppState.currentState === "active") onOpen();
     const sub = AppState.addEventListener("change", (next: AppStateStatus) => {
-      if (
-        appStateRef.current.match(/inactive|background/) &&
-        next === "active"
-      ) {
-        onReturnToForeground();
-        // If a dismiss was pending while the app was suspended, re-schedule it
-        // for the remaining delay so it fires accurately after resuming.
-        if (endActivityTimeoutRef.current !== null && !isRunningRef.current) {
-          // timeout still armed — no action needed; JS resumes the timer
-        }
+      if (next !== "active") {
+        onLeaveForeground();
+      } else if (appStateRef.current !== "active") {
+        onOpen();
       }
       appStateRef.current = next;
     });
@@ -263,10 +355,8 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
   //  when the timer expired) or the user stopped it manually.
 
   function handleTimerDone(silent = false) {
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
-    }
+    stopInterval();
+    const finishedAt = endTimeRef.current ?? Date.now();
     endTimeRef.current = null;
 
     const appIsActive = AppState.currentState === "active";
@@ -278,10 +368,12 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
     }
     // Background: let the scheduled notification fire naturally — do NOT cancel
 
-    // Update Live Activity to "Rest Complete", then dismiss after 5 minutes
+    // Update Live Activity to "Rest Complete", then dismiss it after a while
     // so the Dynamic Island / lock-screen widget doesn't linger indefinitely.
-    updateLiveActivity(Date.now(), selectedRef.current, false).catch(() => {});
-    scheduleActivityEnd();
+    updateLiveActivity(finishedAt, runningTotalRef.current, false).catch(
+      () => {},
+    );
+    scheduleActivityEnd(finishedAt);
 
     // Play in-app alert only when the app is in the foreground AND not already
     // handled by an OS notification (avoids double-alerting)
@@ -323,12 +415,14 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
   }
 
   function startTimer() {
+    cancelRecheck();
     // Cancel any pending Live Activity dismissal from the previous timer.
     cancelActivityEnd();
     const total = selectedRef.current;
     if (total <= 0) return;
     const end = Date.now() + total * 1000;
     endTimeRef.current = end;
+    runningTotalRef.current = total;
     setRemaining(total);
     setIsRunning(true);
     isRunningRef.current = true;
@@ -345,14 +439,15 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
   }
 
   function stopTimer() {
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
-    }
+    cancelRecheck();
+    stopInterval();
     endTimeRef.current = null;
     Notifications.cancelAllScheduledNotificationsAsync().catch(() => {});
-    updateLiveActivity(Date.now(), selectedRef.current, false).catch(() => {});
-    scheduleActivityEnd();
+    const stoppedAt = Date.now();
+    updateLiveActivity(stoppedAt, runningTotalRef.current, false).catch(
+      () => {},
+    );
+    scheduleActivityEnd(stoppedAt);
     setRemaining(selectedRef.current);
     setIsRunning(false);
     isRunningRef.current = false;

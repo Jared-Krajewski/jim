@@ -3,15 +3,14 @@ import AppIntents
 import Foundation
 import UserNotifications
 
-private let stoppedActivityLifetime: TimeInterval = 60 * 5
+/// Same identifier the app uses, so either side can replace the other's alert.
+private let restNotificationID = "rest-timer"
 
 @available(iOS 17.2, *)
-private func dismissalPolicy(after referenceDate: Date) -> ActivityUIDismissalPolicy {
-    let dismissAt = referenceDate.addingTimeInterval(stoppedActivityLifetime)
-    if dismissAt <= Date() {
-        return .immediate
+private func liveTimers() -> [Activity<LiveTimerAttributes>] {
+    Activity<LiveTimerAttributes>.activities.filter {
+        $0.activityState == .active || $0.activityState == .stale
     }
-    return .after(dismissAt)
 }
 
 // MARK: - Stop Timer Intent
@@ -24,23 +23,17 @@ struct StopTimerIntent: LiveActivityIntent {
     // openAppWhenRun defaults to false for LiveActivityIntent
 
     func perform() async throws -> some IntentResult {
-        for activity in Activity<LiveTimerAttributes>.activities
-            where activity.activityState == .active || activity.activityState == .stale
-        {
+        for activity in liveTimers() {
             let stopped = LiveTimerAttributes.ContentState(
                 endTime: Date(),
                 totalSeconds: activity.content.state.totalSeconds,
                 isRunning: false
             )
-            let content = ActivityContent(
-                state: stopped,
-                staleDate: stopped.endTime.addingTimeInterval(stoppedActivityLifetime)
-            )
-            await activity.update(content)
+            await activity.update(stopped.activityContent)
         }
         // Cancel any pending timer alert so it doesn't fire after the user stopped.
         UNUserNotificationCenter.current()
-            .removePendingNotificationRequests(withIdentifiers: ["rest-timer"])
+            .removePendingNotificationRequests(withIdentifiers: [restNotificationID])
         return .result()
     }
 }
@@ -53,50 +46,53 @@ struct ResetTimerIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "Reset Timer"
 
     func perform() async throws -> some IntentResult {
-        for activity in Activity<LiveTimerAttributes>.activities
-            where activity.activityState == .active || activity.activityState == .stale
-        {
+        var restarted: LiveTimerAttributes.ContentState?
+        for activity in liveTimers() {
             let total = activity.content.state.totalSeconds
-            let newEnd = Date().addingTimeInterval(Double(total))
             let running = LiveTimerAttributes.ContentState(
-                endTime: newEnd,
+                endTime: Date().addingTimeInterval(Double(total)),
                 totalSeconds: total,
                 isRunning: true
             )
-            await activity.update(ActivityContent(
-                state: running,
-                staleDate: newEnd.addingTimeInterval(stoppedActivityLifetime)
-            ))
+            await activity.update(running.activityContent)
+            restarted = running
+        }
 
-            // The JS app is suspended in the background and cannot schedule a
-            // notification for this restarted timer — do it here instead.
-            let center = UNUserNotificationCenter.current()
-            // Remove the previous pending alert before adding the new one.
-            center.removePendingNotificationRequests(withIdentifiers: ["rest-timer"])
+        // The JS app is suspended in the background and cannot schedule a
+        // notification for this restarted timer — do it here instead.
+        if let restarted {
+            await scheduleRestNotification(at: restarted.endTime)
+        }
+        return .result()
+    }
 
-            let content = UNMutableNotificationContent()
-            content.title = "Rest Timer"
-            content.body = "Rest complete"
-            // Use the same custom sound that plays in-app (only audible when
-            // the mute switch is off — no Critical Alerts entitlement needed).
-            content.sound = UNNotificationSound(
-                named: UNNotificationSoundName("cat_meow_short.wav")
-            )
-            if #available(iOS 15.0, *) {
-                content.interruptionLevel = .timeSensitive
-            }
+    private func scheduleRestNotification(at endTime: Date) async {
+        let center = UNUserNotificationCenter.current()
+        // Clear the previous alert, including a "Rest complete" that already
+        // fired and is still sitting on the lock screen.
+        center.removePendingNotificationRequests(withIdentifiers: [restNotificationID])
+        center.removeDeliveredNotifications(withIdentifiers: [restNotificationID])
 
-            let trigger = UNTimeIntervalNotificationTrigger(
-                timeInterval: Double(total),
-                repeats: false
-            )
-            let request = UNNotificationRequest(
-                identifier: "rest-timer",
+        let content = UNMutableNotificationContent()
+        content.title = "Rest Timer"
+        content.body = "Rest complete"
+        // Use the same custom sound that plays in-app (only audible when
+        // the mute switch is off — no Critical Alerts entitlement needed).
+        content.sound = UNNotificationSound(
+            named: UNNotificationSoundName("cat_meow_short.wav")
+        )
+        content.interruptionLevel = .timeSensitive
+
+        let trigger = UNTimeIntervalNotificationTrigger(
+            timeInterval: max(endTime.timeIntervalSinceNow, 1),
+            repeats: false
+        )
+        try? await center.add(
+            UNNotificationRequest(
+                identifier: restNotificationID,
                 content: content,
                 trigger: trigger
             )
-            try? await center.add(request)
-        }
-        return .result()
+        )
     }
 }

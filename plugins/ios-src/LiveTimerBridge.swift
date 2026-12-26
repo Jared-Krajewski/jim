@@ -1,6 +1,7 @@
 import ActivityKit
 import Foundation
 import UIKit
+import UserNotifications
 
 /// Native module that starts, updates, and ends a LiveTimerAttributes Live Activity.
 /// Called from JS via NativeModules.LiveTimerBridge.
@@ -10,15 +11,13 @@ import UIKit
 @objc(LiveTimerBridge)
 class LiveTimerBridge: NSObject {
 
-    private let stoppedActivityLifetime: TimeInterval = 60 * 5
-
+    /// Activities that can still be updated. Ended ones stay in
+    /// Activity.activities until the system removes them.
     @available(iOS 16.2, *)
-    private func dismissalPolicy(after referenceDate: Date) -> ActivityUIDismissalPolicy {
-        let dismissAt = referenceDate.addingTimeInterval(stoppedActivityLifetime)
-        if dismissAt <= Date() {
-            return .immediate
+    private static func liveTimers() -> [Activity<LiveTimerAttributes>] {
+        Activity<LiveTimerAttributes>.activities.filter {
+            $0.activityState == .active || $0.activityState == .stale
         }
-        return .after(dismissAt)
     }
 
     @available(iOS 16.2, *)
@@ -32,23 +31,65 @@ class LiveTimerBridge: NSObject {
         }
     }
 
+    /// Clears the timer when the app is closed from the app switcher: the
+    /// lock-screen activity and the "Rest complete" alert that would follow it.
+    /// Called from applicationWillTerminate, so it blocks until both are gone.
+    /// iOS doesn't call that for an app it had already suspended.
     @objc
     static func endAllActivitiesImmediatelySynchronously() {
+        UNUserNotificationCenter.current()
+            .removePendingNotificationRequests(withIdentifiers: ["rest-timer"])
+
         guard #available(iOS 16.2, *) else { return }
 
         let semaphore = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
             await endAllActivitiesImmediately()
+            // Removing is asynchronous. Reading back waits until it's done.
+            _ = await UNUserNotificationCenter.current().pendingNotificationRequests()
             semaphore.signal()
         }
 
         _ = semaphore.wait(timeout: .now() + 2.0)
     }
 
-    // MARK: - Init / deinit
+    // MARK: - Staying awake in the background
+
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     override init() {
         super.init()
+        let center = NotificationCenter.default
+        center.addObserver(
+            self, selector: #selector(stayAwake),
+            name: UIApplication.didEnterBackgroundNotification, object: nil)
+        center.addObserver(
+            self, selector: #selector(allowSleep),
+            name: UIApplication.willEnterForegroundNotification, object: nil)
+    }
+
+    /// iOS suspends the app seconds after it leaves the screen, and doesn't tell
+    /// a suspended app that it was closed. While a timer is showing, ask for the
+    /// extra time iOS allows (just under 30 seconds), so that closing the app soon
+    /// after leaving it still clears the lock screen.
+    @objc private func stayAwake() {
+        guard #available(iOS 16.2, *), backgroundTask == .invalid,
+              !Self.liveTimers().isEmpty else { return }
+        let task = UIApplication.shared.beginBackgroundTask(withName: "Rest timer") { [weak self] in
+            self?.allowSleep()
+        }
+        backgroundTask = task
+        // Finish before the limit: iOS terminates apps that run into it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
+            if self?.backgroundTask == task { self?.allowSleep() }
+        }
+    }
+
+    @objc private func allowSleep() {
+        guard backgroundTask != .invalid else { return }
+        let task = backgroundTask
+        backgroundTask = .invalid
+        UIApplication.shared.endBackgroundTask(task)
     }
 
     // MARK: - Start (or update if one already exists)
@@ -67,45 +108,24 @@ class LiveTimerBridge: NSObject {
 
         let endTime = Date(timeIntervalSince1970: endTimeMs / 1000.0)
         let state = LiveTimerAttributes.ContentState(endTime: endTime, totalSeconds: totalSeconds, isRunning: true)
-        let content = ActivityContent(
-            state: state,
-            staleDate: endTime.addingTimeInterval(stoppedActivityLifetime)
-        )
 
         Task {
-            let now = Date()
-
-            // Remove any previously-stopped or already-expired activity before
-            // starting the next timer so only the newest countdown remains.
-            for activity in Activity<LiveTimerAttributes>.activities {
-                let existingState = activity.content.state
-                guard !existingState.isRunning || existingState.endTime <= now else {
-                    continue
+            // Reuse the activity that's already showing, so the lock screen and
+            // Dynamic Island switch to the new countdown in place.
+            let showing = Self.liveTimers()
+            if let current = showing.first {
+                await current.update(state.activityContent)
+                for extra in showing.dropFirst() {
+                    await extra.end(nil, dismissalPolicy: .immediate)
                 }
-
-                let finishedState = LiveTimerAttributes.ContentState(
-                    endTime: existingState.endTime,
-                    totalSeconds: existingState.totalSeconds,
-                    isRunning: false
-                )
-                let finishedContent = ActivityContent(state: finishedState, staleDate: nil)
-                await activity.end(finishedContent, dismissalPolicy: .immediate)
-            }
-
-            if let existing = Activity<LiveTimerAttributes>.activities.first(where: {
-                ($0.activityState == .active || $0.activityState == .stale)
-                    && $0.content.state.isRunning
-                    && $0.content.state.endTime > now
-            }) {
-                await existing.update(content)
-                resolve(existing.id)
+                resolve(current.id)
                 return
             }
 
             do {
                 let activity = try Activity<LiveTimerAttributes>.request(
                     attributes: LiveTimerAttributes(),
-                    content: content,
+                    content: state.activityContent,
                     pushType: nil
                 )
                 resolve(activity.id)
@@ -134,31 +154,10 @@ class LiveTimerBridge: NSObject {
         let state = LiveTimerAttributes.ContentState(endTime: endTime, totalSeconds: totalSeconds, isRunning: isRunning)
 
         Task {
-            let liveable = Activity<LiveTimerAttributes>.activities.filter {
-                $0.activityState == .active || $0.activityState == .stale
-            }
-            if isRunning {
-                // Timer is running — keep the activity alive with a 5-minute
-                // stale buffer to prevent the spinner if the app is backgrounded.
-                let content = ActivityContent(
-                    state: state,
-                    staleDate: endTime.addingTimeInterval(stoppedActivityLifetime)
-                )
-                for activity in liveable {
-                    await activity.update(content)
-                }
-            } else {
-                // Timer stopped or finished — keep the activity active for the
-                // 5-minute finished window so the Dynamic Island / lock screen
-                // can continue rendering the green completed state. JS or the
-                // native terminate hook will remove it later.
-                let content = ActivityContent(
-                    state: state,
-                    staleDate: endTime.addingTimeInterval(stoppedActivityLifetime)
-                )
-                for activity in liveable {
-                    await activity.update(content)
-                }
+            // A stopped timer keeps its activity, so it can be restarted from
+            // the lock screen. JS or the terminate hook removes it later.
+            for activity in Self.liveTimers() {
+                await activity.update(state.activityContent)
             }
             resolve(NSNull())
         }
@@ -176,11 +175,7 @@ class LiveTimerBridge: NSObject {
             return
         }
 
-        // Skip ended/dismissed activities — they remain in Activity.activities
-        // until the system removes them, but their state is stale.
-        if let activity = Activity<LiveTimerAttributes>.activities.first(where: {
-            $0.activityState == .active || $0.activityState == .stale
-        }) {
+        if let activity = Self.liveTimers().first {
             let s = activity.content.state
             resolve([
                 "isRunning": s.isRunning,

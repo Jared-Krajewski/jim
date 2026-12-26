@@ -220,9 +220,12 @@ export default function ProgressScreen() {
       start: localDateString(subtractDays(now, weekOffset * 7 + 13)),
       end: localDateString(subtractDays(now, weekOffset * 7 + 7)),
     }))
-    // Weeks before the user's first session aren't part of their history.
-    // Weeks after it count even when empty, so time off lowers the baseline.
-    .filter((w) => firstSessionDate !== undefined && w.end >= firstSessionDate)
+    // Only full weeks since the user's first session count. Averaging in the
+    // partial week they started in made steady training look like a spike.
+    // Empty weeks after it do count, so time off lowers the baseline.
+    .filter(
+      (w) => firstSessionDate !== undefined && w.start >= firstSessionDate,
+    )
     .map((w) => loadBetween(w.start, w.end));
 
   const chronicLoad =

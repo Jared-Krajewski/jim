@@ -9,34 +9,26 @@ struct LiveTimerLiveActivity: Widget {
 
         ActivityConfiguration(for: LiveTimerAttributes.self) { context in
 
-            TimerActivityView(
-                endTime: context.state.endTime,
-                totalSeconds: context.state.totalSeconds,
-                isRunning: context.state.isRunning
-            )
+            TimerActivityView(timer: TimerDisplay(context))
 
         } dynamicIsland: { context in
 
-            DynamicIsland {
+            let timer = TimerDisplay(context)
+
+            return DynamicIsland {
 
                 DynamicIslandExpandedRegion(.center) {
-                    DynamicIslandExpandedTimerView(
-                        endTime: context.state.endTime,
-                        totalSeconds: context.state.totalSeconds
-                    )
+                    DynamicIslandExpandedTimerView(timer: timer)
                 }
 
             } compactLeading: {
-                DynamicIslandCompactLeadingTimerView(endTime: context.state.endTime)
+                DynamicIslandCompactLeadingTimerView(timer: timer)
 
             } compactTrailing: {
-                DynamicIslandCompactTrailingTimerView(
-                    endTime: context.state.endTime,
-                    totalSeconds: context.state.totalSeconds
-                )
+                DynamicIslandCompactTrailingTimerView(timer: timer)
 
             } minimal: {
-                DynamicIslandMinimalTimerView(endTime: context.state.endTime)
+                DynamicIslandMinimalTimerView(timer: timer)
             }
         }
     }
@@ -44,15 +36,28 @@ struct LiveTimerLiveActivity: Widget {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-private func formatSeconds(_ sec: Int) -> String {
+/// What to draw for one render of the activity.
+///
+/// iOS only renders these views when the state changes or goes stale. In between
+/// it advances the digits and ring itself, so they must be given the whole
+/// countdown rather than a range that starts "now".
+private struct TimerDisplay {
 
-    let m = sec / 60
-    let s = sec % 60
+    let countdown: ClosedRange<Date>
+    let totalSeconds: Int
+    let isFinished: Bool
 
-    return String(format: "%02d:%02d", m, s)
+    init(_ context: ActivityViewContext<LiveTimerAttributes>) {
+        let state = context.state
+        countdown = state.countdown
+        totalSeconds = state.totalSeconds
+        isFinished = context.isStale || !state.isRunning || state.endTime <= .now
+    }
+
+    var accentColor: Color { isFinished ? .green : .blue }
 }
 
-private func shortFormatSeconds(_ sec: Int) -> String {
+private func formatSeconds(_ sec: Int) -> String {
 
     let m = sec / 60
     let s = sec % 60
@@ -60,192 +65,162 @@ private func shortFormatSeconds(_ sec: Int) -> String {
     return "\(m):" + String(format: "%02d", s)
 }
 
+/// The counting digits, or the full duration once the timer has finished.
+private struct TimerDigits: View {
+
+    let timer: TimerDisplay
+
+    var body: some View {
+
+        Group {
+
+            if timer.isFinished {
+
+                Text(formatSeconds(timer.totalSeconds))
+
+            } else {
+
+                Text(
+                    timerInterval: timer.countdown,
+                    pauseTime: nil,
+                    countsDown: true,
+                    showsHours: false
+                )
+            }
+        }
+        .lineLimit(1)
+        // iOS blurs text while swapping it by default, which looks out of focus.
+        .contentTransition(.identity)
+    }
+}
+
 // ── Lock Screen View ──────────────────────────────────────────────────────────
 
 private struct TimerActivityView: View {
 
-    let endTime: Date
-    let totalSeconds: Int
-    let isRunning: Bool
+    let timer: TimerDisplay
 
     var body: some View {
 
-        TimelineView(.periodic(from: .now, by: 1)) { timeline in
-            let isFinished = timeline.date >= endTime
-            let accentColor = isFinished ? Color.green : Color.blue
+        HStack(spacing: 12) {
 
-            HStack(spacing: 12) {
+            ZStack {
 
-                ZStack {
+                Circle()
+                    .fill(timer.accentColor.opacity(0.25))
+                    .frame(width: 44, height: 44)
 
-                    Circle()
-                        .fill(accentColor.opacity(0.18))
-                        .frame(width: 44, height: 44)
+                Image(systemName: "timer")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(timer.accentColor)
+            }
 
-                    Image(systemName: "timer")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundColor(accentColor)
+            VStack(alignment: .leading, spacing: 2) {
+
+                Text(timer.isFinished ? "Rest Complete" : "Rest Timer")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.white)
+
+                TimerDigits(timer: timer)
+                    .font(
+                        .system(.title2, design: .monospaced, weight: .bold)
+                    )
+                    .monospacedDigit()
+                    .foregroundColor(timer.isFinished ? .green : .white)
+            }
+
+            Spacer()
+
+            if #available(iOS 17.2, *) {
+
+                Button(intent: ResetTimerIntent()) {
+                    ActionIcon(systemName: "arrow.counterclockwise", color: .blue)
                 }
+                .buttonStyle(.plain)
 
-                VStack(alignment: .leading, spacing: 2) {
+                if !timer.isFinished {
 
-                    Text(isFinished ? "Rest Complete" : "Rest Timer")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.primary)
-
-                    if isFinished {
-
-                        Text(formatSeconds(totalSeconds))
-                            .font(
-                                .system(
-                                    .title2,
-                                    design: .monospaced,
-                                    weight: .bold
-                                )
-                            )
-                            .monospacedDigit()
-                            .foregroundColor(.green)
-
-                    } else {
-
-                        Text(
-                            timerInterval: timeline.date...endTime,
-                            countsDown: true
-                        )
-                        .font(
-                            .system(
-                                .title2,
-                                design: .monospaced,
-                                weight: .bold
-                            )
-                        )
-                        .monospacedDigit()
-                        .foregroundColor(.primary)
-                    }
-                }
-
-                Spacer()
-
-                if #available(iOS 17.2, *) {
-
-                    Button(intent: ResetTimerIntent()) {
-
-                        ZStack {
-
-                            Circle()
-                                .fill(Color.blue.opacity(0.15))
-                                .frame(width: 40, height: 40)
-
-                            Image(systemName: "arrow.counterclockwise")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundColor(.blue)
-                        }
+                    Button(intent: StopTimerIntent()) {
+                        ActionIcon(systemName: "stop.fill", color: .red)
                     }
                     .buttonStyle(.plain)
-
-                    if isRunning && !isFinished {
-
-                        Button(intent: StopTimerIntent()) {
-
-                            ZStack {
-
-                                Circle()
-                                    .fill(Color.red.opacity(0.15))
-                                    .frame(width: 40, height: 40)
-
-                                Image(systemName: "stop.fill")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundColor(.red)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .activityBackgroundTint(Color.black.opacity(0.55))
-            .activitySystemActionForegroundColor(.white)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        // The background is dark in both light and dark mode, so the text above
+        // is always white rather than .primary.
+        .activityBackgroundTint(Color.black.opacity(0.55))
+        .activitySystemActionForegroundColor(.white)
+    }
+}
+
+private struct ActionIcon: View {
+
+    let systemName: String
+    let color: Color
+
+    var body: some View {
+
+        ZStack {
+
+            Circle()
+                .fill(color.opacity(0.25))
+                .frame(width: 44, height: 44)
+
+            Image(systemName: systemName)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(color)
+        }
+        .contentShape(Circle())
     }
 }
 
 private struct DynamicIslandExpandedTimerView: View {
 
-    let endTime: Date
-    let totalSeconds: Int
+    let timer: TimerDisplay
 
     var body: some View {
 
-        TimelineView(.periodic(from: .now, by: 1)) { timeline in
-            let isFinished = timeline.date >= endTime
-            let accentColor = isFinished ? Color.green : Color.blue
+        HStack(spacing: 10) {
 
-            HStack(spacing: 10) {
+            Image(systemName: "timer")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundColor(timer.accentColor)
 
-                Image(systemName: "timer")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundColor(accentColor)
-
-                if isFinished {
-
-                    Text(shortFormatSeconds(totalSeconds))
-                        .font(
-                            .system(
-                                size: 28,
-                                design: .monospaced
-                            ).weight(.bold)
-                        )
-                        .monospacedDigit()
-
-                } else {
-
-                    Text(
-                        timerInterval: timeline.date...endTime,
-                        countsDown: true
-                    )
-                    .font(
-                        .system(
-                            size: 28,
-                            design: .monospaced
-                        ).weight(.bold)
-                    )
-                    .monospacedDigit()
-                }
-            }
-            .foregroundColor(.white)
+            TimerDigits(timer: timer)
+                .font(.system(size: 28, design: .monospaced).weight(.bold))
+                .monospacedDigit()
+                .foregroundColor(.white)
         }
     }
 }
 
 private struct DynamicIslandCompactLeadingTimerView: View {
 
-    let endTime: Date
+    let timer: TimerDisplay
 
     var body: some View {
 
-        TimelineView(.periodic(from: .now, by: 1)) { timeline in
-            let isFinished = timeline.date >= endTime
+        if timer.isFinished {
 
-            if isFinished {
-
-                Image(systemName: "timer")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.green)
-                    .frame(width: 18, height: 18)
-
-            } else {
-
-                ProgressView(
-                    timerInterval: timeline.date...endTime,
-                    countsDown: true,
-                    label: { EmptyView() },
-                    currentValueLabel: { EmptyView() }
-                )
-                .progressViewStyle(.circular)
-                .tint(.blue)
+            Image(systemName: "timer")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.green)
                 .frame(width: 18, height: 18)
-            }
+
+        } else {
+
+            ProgressView(
+                timerInterval: timer.countdown,
+                countsDown: true,
+                label: { EmptyView() },
+                currentValueLabel: { EmptyView() }
+            )
+            .progressViewStyle(.circular)
+            .tint(.blue)
+            .frame(width: 18, height: 18)
         }
     }
 }
@@ -256,66 +231,41 @@ private struct DynamicIslandCompactLeadingTimerView: View {
 // trailing-aligned instead of fixed-size.
 private struct DynamicIslandCompactTrailingTimerView: View {
 
-    let endTime: Date
-    let totalSeconds: Int
+    let timer: TimerDisplay
 
     var body: some View {
 
-        TimelineView(.periodic(from: .now, by: 1)) { timeline in
-            let isFinished = timeline.date >= endTime
-
-            Group {
-
-                if isFinished {
-
-                    Text(shortFormatSeconds(totalSeconds))
-                        .foregroundColor(.green)
-
-                } else {
-
-                    Text(
-                        timerInterval: timeline.date...endTime,
-                        pauseTime: nil,
-                        countsDown: true,
-                        showsHours: false
-                    )
-                    .foregroundColor(.blue)
-                }
-            }
+        TimerDigits(timer: timer)
+            .foregroundColor(timer.accentColor)
             .font(.system(size: 14, weight: .semibold).monospacedDigit())
             .multilineTextAlignment(.trailing)
-            .lineLimit(1)
             .minimumScaleFactor(0.8)
             .frame(maxWidth: 36, alignment: .trailing)
-        }
     }
 }
 
 private struct DynamicIslandMinimalTimerView: View {
 
-    let endTime: Date
+    let timer: TimerDisplay
 
     var body: some View {
 
-        TimelineView(.periodic(from: .now, by: 1)) { timeline in
-            let isFinished = timeline.date >= endTime
+        if timer.isFinished {
 
-            if isFinished {
+            Image(systemName: "timer")
+                .font(.system(size: 22, weight: .bold))
+                .foregroundColor(.green)
 
-                Image(systemName: "timer")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundColor(.green)
+        } else {
 
-            } else {
-
-                ProgressView(
-                    timerInterval: timeline.date...endTime,
-                    countsDown: true
-                )
-                .progressViewStyle(.circular)
-                .tint(.blue)
-                .foregroundStyle(.clear)
-            }
+            ProgressView(
+                timerInterval: timer.countdown,
+                countsDown: true,
+                label: { EmptyView() },
+                currentValueLabel: { EmptyView() }
+            )
+            .progressViewStyle(.circular)
+            .tint(.blue)
         }
     }
 }
