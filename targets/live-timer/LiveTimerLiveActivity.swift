@@ -7,9 +7,24 @@ struct LiveTimerLiveActivity: Widget {
 
     var body: some WidgetConfiguration {
 
+        if #available(iOS 18.0, *) {
+            // Uses WatchTimerActivityView on the watch. Without this, the watch
+            // shows the Dynamic Island views, which have no buttons.
+            return configuration.supplementalActivityFamilies([.small])
+        } else {
+            return configuration
+        }
+    }
+
+    private var configuration: some WidgetConfiguration {
+
         ActivityConfiguration(for: LiveTimerAttributes.self) { context in
 
-            TimerActivityView(timer: TimerDisplay(context))
+            if #available(iOS 18.0, *) {
+                AdaptiveTimerActivityView(timer: TimerDisplay(context))
+            } else {
+                TimerActivityView(timer: TimerDisplay(context))
+            }
 
         } dynamicIsland: { context in
 
@@ -44,14 +59,15 @@ struct LiveTimerLiveActivity: Widget {
 private struct TimerDisplay {
 
     let countdown: ClosedRange<Date>
-    let totalSeconds: Int
+    /// What the next countdown starts from
+    let durationSeconds: Int
     let isFinished: Bool
 
     init(_ context: ActivityViewContext<LiveTimerAttributes>) {
         let state = context.state
         countdown = state.countdown
-        totalSeconds = state.totalSeconds
-        isFinished = context.isStale || !state.isRunning || state.endTime <= .now
+        durationSeconds = state.durationSeconds
+        isFinished = context.isStale || !state.isCounting()
     }
 
     var accentColor: Color { isFinished ? .green : .blue }
@@ -76,7 +92,7 @@ private struct TimerDigits: View {
 
             if timer.isFinished {
 
-                Text(formatSeconds(timer.totalSeconds))
+                Text(formatSeconds(timer.durationSeconds))
 
             } else {
 
@@ -176,6 +192,114 @@ private struct ActionIcon: View {
         .contentShape(Circle())
     }
 }
+
+// ── Watch View ────────────────────────────────────────────────────────────────
+
+/// iOS mirrors the lock screen timer to the watch, also when jim's own watch app
+/// isn't installed there.
+@available(iOS 18.0, *)
+private struct AdaptiveTimerActivityView: View {
+
+    @Environment(\.activityFamily) private var family
+
+    let timer: TimerDisplay
+
+    var body: some View {
+
+        if family == .small {
+            WatchTimerActivityView(timer: timer)
+        } else {
+            TimerActivityView(timer: timer)
+        }
+    }
+}
+
+/// Has to fit 152 x 69 points on the smallest watch. Setting a length doesn't
+/// touch a running rest, the same as in the apps.
+@available(iOS 18.0, *)
+private struct WatchTimerActivityView: View {
+
+    let timer: TimerDisplay
+
+    var body: some View {
+
+        VStack(spacing: 4) {
+
+            HStack(spacing: 6) {
+
+                TimerDigits(timer: timer)
+                    .font(.system(size: 24, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .minimumScaleFactor(0.7)
+                    .foregroundColor(timer.isFinished ? .green : .white)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if !timer.isFinished {
+
+                    Button(intent: StopTimerIntent()) {
+                        WatchActionLabel(systemName: "stop.fill", color: .red)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Stop")
+                }
+
+                Button(intent: ResetTimerIntent()) {
+                    WatchActionLabel(
+                        systemName: timer.isFinished ? "play.fill" : "arrow.counterclockwise",
+                        color: .blue
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(timer.isFinished ? "Start" : "Start over")
+            }
+
+            HStack(spacing: 4) {
+
+                ForEach(RestTimerState.presets, id: \.self) { seconds in
+
+                    let isSelected = seconds == timer.durationSeconds
+
+                    Button(intent: SetRestLengthIntent(seconds: seconds)) {
+
+                        Text(formatSeconds(seconds))
+                            .font(.system(size: 13, weight: .medium, design: .rounded))
+                            .minimumScaleFactor(0.8)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, minHeight: 28)
+                            .foregroundColor(isSelected ? .black : .white)
+                            .background(isSelected ? Color.white : Color.white.opacity(0.2))
+                            .clipShape(Capsule())
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .activityBackgroundTint(.black)
+    }
+}
+
+private struct WatchActionLabel: View {
+
+    let systemName: String
+    let color: Color
+
+    var body: some View {
+
+        Image(systemName: systemName)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundColor(color)
+            .frame(width: 38, height: 28)
+            .background(color.opacity(0.25))
+            .clipShape(Capsule())
+            .contentShape(Rectangle())
+    }
+}
+
+// ── Dynamic Island Views ──────────────────────────────────────────────────────
 
 private struct DynamicIslandExpandedTimerView: View {
 
@@ -279,25 +403,10 @@ extension LiveTimerAttributes {
     }
 }
 
-extension LiveTimerAttributes.ContentState {
+extension RestTimerState {
 
-    static var running: LiveTimerAttributes.ContentState {
-
-        .init(
-            endTime: Date.now.addingTimeInterval(90),
-            totalSeconds: 90,
-            isRunning: true
-        )
-    }
-
-    static var stopped: LiveTimerAttributes.ContentState {
-
-        .init(
-            endTime: Date.now,
-            totalSeconds: 90,
-            isRunning: false
-        )
-    }
+    static var running: RestTimerState { RestTimerState().started() }
+    static var finished: RestTimerState { RestTimerState().started().stopped() }
 }
 
 // ── Previews ──────────────────────────────────────────────────────────────────
@@ -313,7 +422,7 @@ extension LiveTimerAttributes.ContentState {
 
 } contentStates: {
 
-    LiveTimerAttributes.ContentState.running
+    RestTimerState.running
 }
 
 @available(iOS 17.2, *)
@@ -327,7 +436,7 @@ extension LiveTimerAttributes.ContentState {
 
 } contentStates: {
 
-    LiveTimerAttributes.ContentState.stopped
+    RestTimerState.finished
 }
 
 @available(iOS 17.2, *)
@@ -341,7 +450,7 @@ extension LiveTimerAttributes.ContentState {
 
 } contentStates: {
 
-    LiveTimerAttributes.ContentState.running
+    RestTimerState.running
 }
 
 @available(iOS 17.2, *)
@@ -355,5 +464,5 @@ extension LiveTimerAttributes.ContentState {
 
 } contentStates: {
 
-    LiveTimerAttributes.ContentState.running
+    RestTimerState.running
 }

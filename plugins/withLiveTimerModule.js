@@ -3,8 +3,9 @@
  *
  * What it does:
  *  1. Sets NSSupportsLiveActivities = true in the main app's Info.plist
- *  2. Copies LiveTimerBridge.m + LiveTimerBridge.swift into ios/<AppName>/
- *  3. Adds those files as source files in the Xcode project
+ *  2. Calls LiveTimerBridge from AppDelegate when the app launches and closes
+ *  3. Copies LiveTimerBridge.m + LiveTimerBridge.swift into ios/ and adds them
+ *     as source files in the Xcode project
  *
  * Run `npx expo prebuild --platform ios --clean` to apply.
  */
@@ -12,7 +13,7 @@
 const {
   withXcodeProject,
   withInfoPlist,
-  withDangerousMod,
+  withAppDelegate,
 } = require("@expo/config-plugins");
 const { withFinalizedMod } = require("@expo/config-plugins");
 const path = require("path");
@@ -21,10 +22,13 @@ const fs = require("fs");
 const BRIDGE_FILES = ["LiveTimerBridge.m", "LiveTimerBridge.swift"];
 const SRC_DIR = path.join(__dirname, "ios-src");
 const BRIDGING_HEADER_IMPORT = "#import <React/RCTBridgeModule.h>";
-const APP_DELEGATE_TERMINATE_HOOK = `
-
+const LAUNCH_RETURN =
+  "    return super.application(application, didFinishLaunchingWithOptions: launchOptions)";
+const LAUNCH_HOOK = "    LiveTimerBridge.appDidLaunch()\n";
+const CLASS_END = "\n}\n\nclass ReactNativeDelegate";
+const TERMINATE_HOOK = `
   public override func applicationWillTerminate(_ application: UIApplication) {
-    LiveTimerBridge.endAllActivitiesImmediatelySynchronously()
+    LiveTimerBridge.appWillTerminate()
     super.applicationWillTerminate(application)
   }
 `;
@@ -56,29 +60,17 @@ function ensureReactBridgeImport(bridgingHeaderPath) {
   );
 }
 
-function ensureAppDelegateTerminateHook(appDelegatePath) {
-  if (!fs.existsSync(appDelegatePath)) {
-    return;
-  }
-
-  const current = fs.readFileSync(appDelegatePath, "utf8");
-  if (current.includes("applicationWillTerminate(_ application: UIApplication)")) {
-    return;
-  }
-
-  const marker = "\n}\n\nclass ReactNativeDelegate";
-  if (!current.includes(marker)) {
-    console.warn(
-      "[withLiveTimerModule] Could not find AppDelegate insertion point for termination hook.",
+/** Tells the rest timer when the app launches and when it's closed. */
+function addAppDelegateHooks(contents) {
+  if (contents.includes(LAUNCH_HOOK)) return contents;
+  if (!contents.includes(LAUNCH_RETURN) || !contents.includes(CLASS_END)) {
+    throw new Error(
+      "[withLiveTimerModule] AppDelegate.swift didn't match the expected template; update this plugin.",
     );
-    return;
   }
-
-  const patched = current.replace(
-    marker,
-    `${APP_DELEGATE_TERMINATE_HOOK}\n}\n\nclass ReactNativeDelegate`,
-  );
-  fs.writeFileSync(appDelegatePath, patched);
+  return contents
+    .replace(LAUNCH_RETURN, `${LAUNCH_HOOK}${LAUNCH_RETURN}`)
+    .replace(CLASS_END, `\n${TERMINATE_HOOK}${CLASS_END.slice(1)}`);
 }
 
 /** @type {import('@expo/config-plugins').ConfigPlugin} */
@@ -91,19 +83,10 @@ const withLiveTimerModule = (config) => {
     return c;
   });
 
-  config = withDangerousMod(config, [
-    "ios",
-    async (c) => {
-      const appDelegatePath = path.join(
-        c.modRequest.projectRoot,
-        "ios",
-        c.modRequest.projectName,
-        "AppDelegate.swift",
-      );
-      ensureAppDelegateTerminateHook(appDelegatePath);
-      return c;
-    },
-  ]);
+  config = withAppDelegate(config, (c) => {
+    c.modResults.contents = addAppDelegateHooks(c.modResults.contents);
+    return c;
+  });
 
   // ── 2. Xcode project ──────────────────────────────────────────────────────
   config = withXcodeProject(config, (c) => {
@@ -155,8 +138,8 @@ const withLiveTimerModule = (config) => {
 
     // Link AppIntents.framework to the main app — required so the system can
     // discover and invoke StopTimerIntent / ResetTimerIntent from the lock screen.
-    // (_shared/ files like LiveTimerIntents.swift are already included in the main
-    // app target by @bacons/apple-targets — no separate copy needed here.)
+    // (Files in _shared/ folders, like LiveTimerIntents.swift, are already included
+    // in the main app target by @bacons/apple-targets — no separate copy needed here.)
     try {
       xcodeProject.addFramework("AppIntents.framework", { target: targetKey });
     } catch (_) {

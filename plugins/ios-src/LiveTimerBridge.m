@@ -3,25 +3,14 @@
 // This file must stay in the main app target alongside LiveTimerBridge.swift.
 
 #import <React/RCTBridgeModule.h>
+#import <React/RCTEventEmitter.h>
 
-@interface RCT_EXTERN_MODULE(LiveTimerBridge, NSObject)
+@interface RCT_EXTERN_MODULE(LiveTimerBridge, RCTEventEmitter)
 
-RCT_EXTERN_METHOD(startActivity:(double)endTimeMs
-                  totalSeconds:(NSInteger)totalSeconds
-                  resolve:(RCTPromiseResolveBlock)resolve
+RCT_EXTERN_METHOD(getTimer:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
 
-RCT_EXTERN_METHOD(updateActivity:(double)endTimeMs
-                  totalSeconds:(NSInteger)totalSeconds
-                  isRunning:(BOOL)isRunning
-                  resolve:(RCTPromiseResolveBlock)resolve
-                  reject:(RCTPromiseRejectBlock)reject)
-
-RCT_EXTERN_METHOD(getActivityState:(RCTPromiseResolveBlock)resolve
-                  reject:(RCTPromiseRejectBlock)reject)
-
-RCT_EXTERN_METHOD(endActivity:(RCTPromiseResolveBlock)resolve
-                  reject:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(setCountdown:(NSDictionary *)timer)
+RCT_EXTERN_METHOD(setDuration:(NSDictionary *)timer)
 
 @end
-

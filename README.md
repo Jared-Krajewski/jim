@@ -36,6 +36,28 @@ Settings can also export and import the same data as a JSON file.
 The code is in `src/cloudBackup.ts` (what to save and keep), `src/BackupContext.tsx`
 (when), and `plugins/ios-src/CloudBackup*` (iCloud files).
 
+## Rest timer and Apple Watch
+
+The rest timer can be controlled from the app, the lock screen and an Apple
+Watch. The watch app is optional: it comes with the iPhone app, and nothing
+changes for people without a watch.
+
+- **One timer:** each device keeps a copy of the timer. The countdown and the
+  rest length are each stamped with when they last changed, and the newest wins
+  (`targets/_shared/RestTimerState.swift`).
+- **On iPhone:** `targets/live-timer/_shared/RestTimerCenter.swift` holds the
+  timer, the lock screen activity and the "Rest complete" alert. It works while
+  JS isn't running. `src/TimerContext.tsx` shows the same timer in the app.
+- **On the watch:** `targets/watch/`. Changes go through
+  `targets/watch/_shared/RestTimerLink.swift`.
+- **Mirrored timer:** iOS also shows the lock screen timer in the watch's Smart
+  Stack, with its own layout and buttons (`WatchTimerActivityView` in
+  `targets/live-timer/LiveTimerLiveActivity.swift`). It works without the watch
+  app. Tapping it outside the buttons opens the watch app if it's installed, and
+  otherwise offers to open jim on the iPhone.
+- **Alert:** the iPhone schedules it, and iOS shows it on the watch while the
+  iPhone is locked. The watch only schedules its own if it can't reach the iPhone.
+
 ## Getting Started
 
 Install dependencies:
@@ -83,6 +105,9 @@ If you need both platforms:
 ```bash
 npx expo prebuild --clean
 ```
+
+Building for iOS also builds the watch app, so Xcode needs watchOS installed
+(Xcode > Settings > Components).
 
 `ios/` and `android/` are generated and not committed. Prebuild deletes and
 recreates them, so make native changes in `plugins/` and `targets/`.

@@ -326,6 +326,7 @@ export default function TimerScreen() {
   const {
     selectedSeconds,
     remaining,
+    totalSeconds,
     isRunning,
     setSelectedSeconds,
     startTimer,
@@ -360,14 +361,14 @@ export default function TimerScreen() {
         duration: 300,
         easing: Easing.out(Easing.cubic),
       });
-    } else if (isRunning && selectedSeconds > 0) {
-      const elapsed = Math.max(0, Math.min(1, 1 - remaining / selectedSeconds));
+    } else {
+      const elapsed = Math.max(0, Math.min(1, 1 - remaining / totalSeconds));
       sweepAnim.value = withTiming(elapsed, {
         duration: 600,
         easing: Easing.linear,
       });
     }
-  }, [remaining, isRunning, selectedSeconds, sweepAnim]);
+  }, [remaining, isRunning, totalSeconds, sweepAnim]);
 
   const animatedArcProps = useAnimatedProps(() => ({
     strokeDashoffset: CIRCUMFERENCE * sweepAnim.value,
@@ -376,7 +377,6 @@ export default function TimerScreen() {
   // ── Handlers ──────────────────────────────────────────────────────────────────
 
   function pickPreset(seconds: number) {
-    if (isRunning) stopTimer();
     setSelectedSeconds(seconds);
     setActiveWheel(null);
   }

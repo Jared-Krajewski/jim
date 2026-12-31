@@ -3,12 +3,14 @@ import Colors from "@/constants/Colors";
 import {
   WorkoutSession,
   WorkoutTemplate,
+  archiveTemplate,
   createTemplate,
   deleteSession,
   deleteTemplate,
   getRecentSessions,
   getTemplates,
   reorderTemplates,
+  unarchiveTemplate,
 } from "@/src/db/database";
 import { useBackup } from "@/src/BackupContext";
 import { useActiveWorkout } from "@/src/WorkoutContext";
@@ -50,6 +52,8 @@ export default function WorkoutsScreen() {
 
   const [activeTab, setActiveTab] = useState<Tab>("templates");
   const [templates, setTemplates] = useState<WorkoutTemplate[]>([]);
+  const [archived, setArchived] = useState<WorkoutTemplate[]>([]);
+  const [showArchived, setShowArchived] = useState(false);
   const [sessions, setSessions] = useState<WorkoutSession[]>([]);
   const [creatingTemplate, setCreatingTemplate] = useState(false);
 
@@ -144,13 +148,35 @@ export default function WorkoutsScreen() {
   );
 
   const load = useCallback(() => {
-    getTemplates().then(setTemplates).catch(console.error);
+    getTemplates()
+      .then((all) => {
+        setTemplates(all.filter((t) => t.archived_at === null));
+        setArchived(
+          all
+            .filter((t) => t.archived_at !== null)
+            .sort((a, b) => b.archived_at! - a.archived_at!),
+        );
+      })
+      .catch(console.error);
     getRecentSessions().then(setSessions).catch(console.error);
     // A backup can be restored while this screen is showing
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [restoreCount]);
 
   useFocusEffect(load);
+
+  async function setTemplateArchived(t: WorkoutTemplate, archive: boolean) {
+    try {
+      await (archive ? archiveTemplate(t.id) : unarchiveTemplate(t.id));
+    } catch (e) {
+      console.error(e);
+      Alert.alert(
+        archive ? "Couldn't archive template" : "Couldn't restore template",
+        "Please try again.",
+      );
+    }
+    load();
+  }
 
   function confirmDeleteTemplate(t: WorkoutTemplate) {
     Alert.alert(
@@ -311,7 +337,9 @@ export default function WorkoutsScreen() {
                   color={theme.textMuted}
                 />
                 <Text style={[styles.emptyText, { color: theme.textMuted }]}>
-                  No templates yet.{"\n"}Create one to plan your workouts!
+                  {archived.length > 0
+                    ? "All your templates are archived."
+                    : "No templates yet.\nCreate one to plan your workouts!"}
                 </Text>
               </View>
             )}
@@ -404,6 +432,17 @@ export default function WorkoutsScreen() {
                       </TouchableOpacity>
                       <TouchableOpacity
                         style={styles.iconBtn}
+                        onPress={() => setTemplateArchived(item, true)}
+                        accessibilityLabel={`Archive ${item.name}`}
+                      >
+                        <Ionicons
+                          name="archive"
+                          size={17}
+                          color={theme.textSecondary}
+                        />
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={styles.iconBtn}
                         onPress={() => confirmDeleteTemplate(item)}
                       >
                         <Ionicons
@@ -456,6 +495,71 @@ export default function WorkoutsScreen() {
                 </Animated.View>
               );
             })}
+
+            {archived.length > 0 && (
+              <TouchableOpacity
+                style={styles.archiveHeader}
+                onPress={() => setShowArchived((shown) => !shown)}
+                accessibilityRole="button"
+                accessibilityState={{ expanded: showArchived }}
+              >
+                <Ionicons
+                  name="archive-outline"
+                  size={18}
+                  color={theme.textSecondary}
+                />
+                <Text
+                  style={[styles.archiveTitle, { color: theme.textSecondary }]}
+                >
+                  Archived ({archived.length})
+                </Text>
+                <Ionicons
+                  name={showArchived ? "chevron-up" : "chevron-down"}
+                  size={18}
+                  color={theme.textSecondary}
+                />
+              </TouchableOpacity>
+            )}
+            {showArchived &&
+              archived.map((item) => (
+                <View
+                  key={item.id}
+                  style={[
+                    styles.archivedCard,
+                    { backgroundColor: theme.card, borderColor: theme.border },
+                  ]}
+                >
+                  <TouchableOpacity
+                    style={{ flex: 1 }}
+                    onPress={() => router.push(`/workout/${item.id}`)}
+                  >
+                    <Text
+                      style={[
+                        styles.archivedName,
+                        { color: theme.textSecondary },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {item.name}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.restoreBtn}
+                    onPress={() => setTemplateArchived(item, false)}
+                    accessibilityLabel={`Restore ${item.name}`}
+                  >
+                    <Text style={[styles.restoreText, { color: theme.text }]}>
+                      Restore
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.iconBtn}
+                    onPress={() => confirmDeleteTemplate(item)}
+                  >
+                    <Ionicons name="trash" size={17} color={Colors.danger} />
+                  </TouchableOpacity>
+                </View>
+              ))}
           </ScrollView>
         </View>
       ) : (
@@ -602,6 +706,28 @@ function makeStyles(theme: (typeof Colors)["light"]) {
       marginTop: 8,
     },
     startBtnText: { color: "#fff", fontWeight: "600", fontSize: 15 },
+    archiveHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      paddingVertical: 12,
+      paddingHorizontal: 4,
+    },
+    archiveTitle: { flex: 1, fontSize: 14, fontWeight: "600" },
+    archivedCard: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      borderRadius: 12,
+      borderWidth: 1,
+      paddingVertical: 8,
+      paddingLeft: 14,
+      paddingRight: 8,
+      marginBottom: 8,
+    },
+    archivedName: { fontSize: 15, fontWeight: "600", paddingVertical: 6 },
+    restoreBtn: { paddingHorizontal: 10, paddingVertical: 6 },
+    restoreText: { fontSize: 14, fontWeight: "600" },
     historyCard: {
       flexDirection: "row",
       alignItems: "center",

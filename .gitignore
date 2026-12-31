@@ -43,3 +43,6 @@ yarn-error.*
 # EAS build output
 *.aab
 *.ipa
+
+# generated from the app icon by prebuild
+/targets/*/Assets.xcassets

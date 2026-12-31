@@ -10,12 +10,13 @@ import {
   SessionDuration,
   getAllTimeMuscleGroupVolumes,
   getAllVolumeProgress,
+  getDailySets,
   getExerciseProgress,
   getExercisesWithData,
   getMuscleGroupProgress,
   getSessionDurations,
 } from "@/src/db/database";
-import { localDateString } from "@/src/dates";
+import { DailySets, getTrainingLoad } from "@/src/trainingLoad";
 import { LBS_PER_KG } from "@/src/units";
 import { useUnit } from "@/src/UnitContext";
 import { Ionicons } from "@expo/vector-icons";
@@ -78,6 +79,7 @@ export default function ProgressScreen() {
   const [sessionDurations, setSessionDurations] = useState<SessionDuration[]>(
     [],
   );
+  const [dailySets, setDailySets] = useState<DailySets[]>([]);
 
   useFocusEffect(
     useCallback(() => {
@@ -97,6 +99,9 @@ export default function ProgressScreen() {
         .catch(() => {});
       getSessionDurations()
         .then(setSessionDurations)
+        .catch(() => {});
+      getDailySets()
+        .then(setDailySets)
         .catch(() => {});
       // A backup can be restored while this screen is showing
       // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -201,53 +206,7 @@ export default function ProgressScreen() {
 
   const mainChartLayout = chartLayout(chartData.length, chartWidth, 12, 24);
 
-  function subtractDays(date: Date, days: number): Date {
-    const result = new Date(date);
-    result.setDate(result.getDate() - days);
-    return result;
-  }
-
-  // Total minutes trained between two local dates, inclusive.
-  function loadBetween(start: string, end: string): number {
-    return sessionDurations
-      .filter((s) => s.date >= start && s.date <= end)
-      .reduce((sum, d) => sum + d.duration_minutes, 0);
-  }
-
-  // ACWR computation
-  const now = new Date();
-
-  // Acute = total load over last 7 days (today + 6 prior days)
-  const acuteLoad = loadBetween(
-    localDateString(subtractDays(now, 6)),
-    localDateString(now),
-  );
-
-  // Chronic = average weekly load over the 4 weeks before the acute week
-  // (days 7–13, 14–20, 21–27, 28–34 ago).
-  const firstSessionDate = sessionDurations[0]?.date;
-  const chronicWeeks = [0, 1, 2, 3]
-    .map((weekOffset) => ({
-      start: localDateString(subtractDays(now, weekOffset * 7 + 13)),
-      end: localDateString(subtractDays(now, weekOffset * 7 + 7)),
-    }))
-    // Only full weeks since the user's first session count. Averaging in the
-    // partial week they started in made steady training look like a spike.
-    // Empty weeks after it do count, so time off lowers the baseline.
-    .filter(
-      (w) => firstSessionDate !== undefined && w.start >= firstSessionDate,
-    )
-    .map((w) => loadBetween(w.start, w.end));
-
-  const chronicLoad =
-    chronicWeeks.length > 0
-      ? chronicWeeks.reduce((a, b) => a + b, 0) / chronicWeeks.length
-      : 0;
-
-  // Require at least 2 historical weeks before showing ACWR
-  const hasEnoughHistory = chronicWeeks.length > 1;
-  const acwr =
-    hasEnoughHistory && chronicLoad > 0 ? acuteLoad / chronicLoad : null;
+  const { thisWeek, average, ratio: acwr } = getTrainingLoad(dailySets);
 
   function acwrZone(v: number | null): {
     color: string;
@@ -259,32 +218,32 @@ export default function ProgressScreen() {
         color: theme.textMuted,
         label: "Building Baseline",
         description:
-          "Train consistently for multiple weeks to establish your baseline.",
+          "This needs 3 weeks of workouts to compare with.",
       };
     if (v < 0.8)
       return {
         color: "#5B9BD5",
-        label: "Under-training",
-        description:
-          "You're below your recent baseline. Volume may be too low.",
+        label: "Lighter Than Usual",
+        description: "You've done less this week than your recent average.",
       };
     if (v <= 1.3)
       return {
         color: Colors.success,
-        label: "Optimal Zone",
-        description: "Training load is balanced and sustainable.",
+        label: "On Track",
+        description: "This week is in line with your recent average.",
       };
     if (v <= 1.5)
       return {
         color: Colors.warning,
-        label: "Overreaching",
+        label: "Building Up",
         description:
-          "Fatigue is elevated. Consider a lighter session or recovery day.",
+          "You're doing more than your recent average. Keep an eye on recovery.",
       };
     return {
       color: Colors.danger,
-      label: "Overtraining Risk",
-      description: "Training load has spiked sharply. Recovery is recommended.",
+      label: "Sharp Increase",
+      description:
+        "This week is well above your recent average. That's normal after time off, but take it easy if you feel run down.",
     };
   }
 
@@ -708,7 +667,7 @@ export default function ProgressScreen() {
                         fontWeight: "600",
                       }}
                     >
-                      ACUTE (LAST 7d)
+                      LAST 7 DAYS
                     </Text>
                     <Text
                       style={{
@@ -717,7 +676,7 @@ export default function ProgressScreen() {
                         color: theme.text,
                       }}
                     >
-                      {Math.round(acuteLoad)} min/wk
+                      {thisWeek} sets
                     </Text>
                   </View>
                   <View>
@@ -728,7 +687,7 @@ export default function ProgressScreen() {
                         fontWeight: "600",
                       }}
                     >
-                      CHRONIC (4wk avg)
+                      4-WEEK AVERAGE
                     </Text>
                     <Text
                       style={{
@@ -737,7 +696,7 @@ export default function ProgressScreen() {
                         color: theme.text,
                       }}
                     >
-                      {Math.round(chronicLoad)} min/wk
+                      {Math.round(average)} sets/wk
                     </Text>
                   </View>
                 </View>

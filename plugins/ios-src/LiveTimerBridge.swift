@@ -1,212 +1,121 @@
-import ActivityKit
 import Foundation
+import React
 import UIKit
-import UserNotifications
 
-/// Native module that starts, updates, and ends a LiveTimerAttributes Live Activity.
-/// Called from JS via NativeModules.LiveTimerBridge.
+/// Connects the rest timer to the app: to JS through
+/// NativeModules.LiveTimerBridge, and to the watch and the app's life cycle.
 ///
-/// LiveTimerAttributes is defined in targets/_shared/LiveTimerAttributes.swift,
-/// which @bacons/apple-targets links into the main app target automatically.
+/// The timer itself is in targets/live-timer/_shared/RestTimerCenter.swift.
 @objc(LiveTimerBridge)
-class LiveTimerBridge: NSObject {
+class LiveTimerBridge: RCTEventEmitter {
 
-    /// Activities that can still be updated. Ended ones stay in
-    /// Activity.activities until the system removes them.
-    @available(iOS 16.2, *)
-    private static func liveTimers() -> [Activity<LiveTimerAttributes>] {
-        Activity<LiveTimerAttributes>.activities.filter {
-            $0.activityState == .active || $0.activityState == .stale
+    private static let changedEvent = "restTimerChanged"
+    private static weak var listening: LiveTimerBridge?
+
+    // MARK: - App life cycle
+
+    private static var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+
+    /// Called from didFinishLaunching. iOS also launches the app in the
+    /// background, without starting JS, for a lock screen button or a message
+    /// from the watch. Both have to work then too.
+    @MainActor
+    @objc static func appDidLaunch() {
+        let timer = RestTimerCenter.shared
+        timer.isAppActive = { UIApplication.shared.applicationState == .active }
+        timer.onChange = { state in
+            listening?.sendEvent(withName: changedEvent, body: state.dictionary)
+            RestTimerLink.shared.send(state)
         }
-    }
-
-    @available(iOS 16.2, *)
-    private static func endAllActivitiesImmediately() async {
-        await withTaskGroup(of: Void.self) { group in
-            for activity in Activity<LiveTimerAttributes>.activities {
-                group.addTask {
-                    await activity.end(nil, dismissalPolicy: .immediate)
-                }
-            }
+        RestTimerLink.shared.onReceive = { state in
+            timer.merge(state)
+            await timer.finishUpdating()
+            return timer.state
         }
-    }
+        RestTimerLink.shared.onConnect = { RestTimerLink.shared.send(timer.state) }
+        RestTimerLink.shared.activate()
 
-    /// Clears the timer when the app is closed from the app switcher: the
-    /// lock-screen activity and the "Rest complete" alert that would follow it.
-    /// Called from applicationWillTerminate, so it blocks until both are gone.
-    /// iOS doesn't call that for an app it had already suspended.
-    @objc
-    static func endAllActivitiesImmediatelySynchronously() {
-        UNUserNotificationCenter.current()
-            .removePendingNotificationRequests(withIdentifiers: ["rest-timer"])
-
-        guard #available(iOS 16.2, *) else { return }
-
-        let semaphore = DispatchSemaphore(value: 0)
-        Task.detached(priority: .userInitiated) {
-            await endAllActivitiesImmediately()
-            // Removing is asynchronous. Reading back waits until it's done.
-            _ = await UNUserNotificationCenter.current().pendingNotificationRequests()
-            semaphore.signal()
-        }
-
-        _ = semaphore.wait(timeout: .now() + 2.0)
-    }
-
-    // MARK: - Staying awake in the background
-
-    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
-
-    override init() {
-        super.init()
         let center = NotificationCenter.default
         center.addObserver(
-            self, selector: #selector(stayAwake),
-            name: UIApplication.didEnterBackgroundNotification, object: nil)
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in
+            // Shows a timer started on the watch, or clears an old one
+            MainActor.assumeIsolated { timer.updateActivity() }
+        }
         center.addObserver(
-            self, selector: #selector(allowSleep),
-            name: UIApplication.willEnterForegroundNotification, object: nil)
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { stayAwake() }
+        }
+        center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { allowSleep() }
+        }
+    }
+
+    @MainActor
+    @objc static func appWillTerminate() {
+        RestTimerCenter.shared.clearBeforeTermination()
     }
 
     /// iOS suspends the app seconds after it leaves the screen, and doesn't tell
     /// a suspended app that it was closed. While a timer is showing, ask for the
     /// extra time iOS allows (just under 30 seconds), so that closing the app soon
     /// after leaving it still clears the lock screen.
-    @objc private func stayAwake() {
+    @MainActor
+    private static func stayAwake() {
         guard #available(iOS 16.2, *), backgroundTask == .invalid,
-              !Self.liveTimers().isEmpty else { return }
-        let task = UIApplication.shared.beginBackgroundTask(withName: "Rest timer") { [weak self] in
-            self?.allowSleep()
+              !RestTimerCenter.liveTimers().isEmpty else { return }
+        let task = UIApplication.shared.beginBackgroundTask(withName: "Rest timer") {
+            MainActor.assumeIsolated { allowSleep() }
         }
         backgroundTask = task
         // Finish before the limit: iOS terminates apps that run into it.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
-            if self?.backgroundTask == task { self?.allowSleep() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
+            if backgroundTask == task { allowSleep() }
         }
     }
 
-    @objc private func allowSleep() {
+    @MainActor
+    private static func allowSleep() {
         guard backgroundTask != .invalid else { return }
         let task = backgroundTask
         backgroundTask = .invalid
         UIApplication.shared.endBackgroundTask(task)
     }
 
-    // MARK: - Start (or update if one already exists)
+    // MARK: - JS
 
-    @objc(startActivity:totalSeconds:resolve:reject:)
-    func startActivity(
-        _ endTimeMs: Double,
-        totalSeconds: Int,
-        resolve: @escaping RCTPromiseResolveBlock,
-        reject: @escaping RCTPromiseRejectBlock
-    ) {
-        guard #available(iOS 16.2, *) else {
-            resolve(NSNull())
-            return
-        }
+    override static func requiresMainQueueSetup() -> Bool { false }
+    override func supportedEvents() -> [String]! { [Self.changedEvent] }
+    override func startObserving() { Self.listening = self }
+    override func stopObserving() { if Self.listening === self { Self.listening = nil } }
 
-        let endTime = Date(timeIntervalSince1970: endTimeMs / 1000.0)
-        let state = LiveTimerAttributes.ContentState(endTime: endTime, totalSeconds: totalSeconds, isRunning: true)
-
-        Task {
-            // Reuse the activity that's already showing, so the lock screen and
-            // Dynamic Island switch to the new countdown in place.
-            let showing = Self.liveTimers()
-            if let current = showing.first {
-                await current.update(state.activityContent)
-                for extra in showing.dropFirst() {
-                    await extra.end(nil, dismissalPolicy: .immediate)
-                }
-                resolve(current.id)
-                return
-            }
-
-            do {
-                let activity = try Activity<LiveTimerAttributes>.request(
-                    attributes: LiveTimerAttributes(),
-                    content: state.activityContent,
-                    pushType: nil
-                )
-                resolve(activity.id)
-            } catch {
-                reject("LIVE_ACTIVITY_ERROR", error.localizedDescription, error)
-            }
-        }
-    }
-
-    // MARK: - Update state
-
-    @objc(updateActivity:totalSeconds:isRunning:resolve:reject:)
-    func updateActivity(
-        _ endTimeMs: Double,
-        totalSeconds: Int,
-        isRunning: Bool,
-        resolve: @escaping RCTPromiseResolveBlock,
-        reject: @escaping RCTPromiseRejectBlock
-    ) {
-        guard #available(iOS 16.2, *) else {
-            resolve(NSNull())
-            return
-        }
-
-        let endTime = Date(timeIntervalSince1970: endTimeMs / 1000.0)
-        let state = LiveTimerAttributes.ContentState(endTime: endTime, totalSeconds: totalSeconds, isRunning: isRunning)
-
-        Task {
-            // A stopped timer keeps its activity, so it can be restarted from
-            // the lock screen. JS or the terminate hook removes it later.
-            for activity in Self.liveTimers() {
-                await activity.update(state.activityContent)
-            }
-            resolve(NSNull())
-        }
-    }
-
-    // MARK: - Get current activity state (for syncing app UI after widget interactions)
-
-    @objc(getActivityState:reject:)
-    func getActivityState(
+    @objc(getTimer:reject:)
+    func getTimer(
         _ resolve: @escaping RCTPromiseResolveBlock,
         reject: @escaping RCTPromiseRejectBlock
     ) {
-        guard #available(iOS 16.2, *) else {
-            resolve(NSNull())
-            return
-        }
-
-        if let activity = Self.liveTimers().first {
-            let s = activity.content.state
-            resolve([
-                "isRunning": s.isRunning,
-                "endTimeMs": s.endTime.timeIntervalSince1970 * 1000.0,
-                "totalSeconds": s.totalSeconds
-            ] as [String: Any])
-        } else {
-            resolve(NSNull())
-        }
+        onMain { resolve(RestTimerCenter.shared.state.dictionary) }
     }
 
-    // MARK: - End
-
-    @objc(endActivity:reject:)
-    func endActivity(
-        _ resolve: @escaping RCTPromiseResolveBlock,
-        reject: @escaping RCTPromiseRejectBlock
-    ) {
-        guard #available(iOS 16.2, *) else {
-            resolve(NSNull())
-            return
-        }
-
-        Task {
-            for activity in Activity<LiveTimerAttributes>.activities {
-                await activity.end(nil, dismissalPolicy: .immediate)
-            }
-            resolve(NSNull())
-        }
+    /// Saves a countdown started or stopped in the app.
+    @objc(setCountdown:)
+    func setCountdown(_ timer: [String: Any]) {
+        guard let state = RestTimerState(timer) else { return }
+        onMain { RestTimerCenter.shared.setCountdown(from: state) }
     }
 
-    @objc static func requiresMainQueueSetup() -> Bool { false }
+    /// Saves a rest length set in the app.
+    @objc(setDuration:)
+    func setDuration(_ timer: [String: Any]) {
+        guard let state = RestTimerState(timer) else { return }
+        onMain { RestTimerCenter.shared.setDuration(from: state) }
+    }
+
+    /// Runs calls from JS on the main thread, in the order they were made.
+    private func onMain(_ work: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.async { MainActor.assumeIsolated { work() } }
+    }
 }
-

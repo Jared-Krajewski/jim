@@ -1,3 +1,4 @@
+import type { DailySets } from "@/src/trainingLoad";
 import { toLbs } from "@/src/units";
 import * as SQLite from "expo-sqlite";
 
@@ -169,6 +170,7 @@ async function initDatabase(database: SQLite.SQLiteDatabase): Promise<void> {
     await addColumnIfMissing(database, "template_exercises", "default_weight", "REAL NOT NULL DEFAULT 0");
     await addColumnIfMissing(database, "template_exercises", "default_unit", "TEXT NOT NULL DEFAULT 'lbs'");
     await addColumnIfMissing(database, "workout_templates", "sort_order", "INTEGER NOT NULL DEFAULT 0");
+    await addColumnIfMissing(database, "workout_templates", "archived_at", "INTEGER");
     await addColumnIfMissing(database, "session_sets", "done_at", "INTEGER");
     await addColumnIfMissing(database, "workout_sessions", "exercise_order", "TEXT");
   });
@@ -194,10 +196,38 @@ async function initDatabase(database: SQLite.SQLiteDatabase): Promise<void> {
       );
     });
   }
+  if (version < 3) {
+    // Workouts nobody ended were recorded as lasting the maximum time.
+    await database.withTransactionAsync(async () => {
+      await database.execAsync(
+        `${TRIM_UNENDED_SESSIONS_SQL};
+         PRAGMA user_version = 3;`,
+      );
+    });
+  }
 }
 
+/** Workouts are auto-ended at this length, and a session's recorded
+ *  duration never exceeds it. */
+export const MAX_WORKOUT_SECONDS = 2 * 60 * 60;
+
+/** Ends workouts that ran to the maximum length when their last exercise was
+ *  marked done instead. Only if every exercise was: otherwise the workout went
+ *  on after that, for an unknown time, and is left as it is. */
+const TRIM_UNENDED_SESSIONS_SQL = `
+  UPDATE workout_sessions
+  SET completed_at = (
+    SELECT MAX(done_at) / 1000 FROM session_sets
+    WHERE session_id = workout_sessions.id AND completed = 1)
+  WHERE completed_at - started_at >= ${MAX_WORKOUT_SECONDS}
+    AND (SELECT MAX(done_at) / 1000 FROM session_sets
+         WHERE session_id = workout_sessions.id AND completed = 1)
+        BETWEEN started_at + 1 AND completed_at
+    AND NOT EXISTS (SELECT 1 FROM session_sets
+                    WHERE session_id = workout_sessions.id AND completed = 0)`;
+
 /** Latest schema version. Bump this when appending a migration step. */
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 async function addColumnIfMissing(
   database: SQLite.SQLiteDatabase,
@@ -522,6 +552,8 @@ export type WorkoutTemplate = {
   notes: string;
   created_at: number;
   sort_order: number;
+  /** Epoch ms when it was archived; null while it's in use. */
+  archived_at: number | null;
 };
 
 export type TemplateExercise = {
@@ -616,6 +648,7 @@ export async function deleteExercise(id: number): Promise<void> {
 
 // ─── Template Queries ────────────────────────────────────────────────────────
 
+/** All templates, archived ones included. */
 export async function getTemplates(): Promise<WorkoutTemplate[]> {
   const database = await getDatabase();
   return database.getAllAsync<WorkoutTemplate>(
@@ -664,6 +697,26 @@ export async function updateTemplate(
   await write(
     "UPDATE workout_templates SET name = ?, notes = ? WHERE id = ?",
     [name, notes, id],
+  );
+}
+
+/** Hides a template from the main list without deleting it. */
+export async function archiveTemplate(id: number): Promise<void> {
+  await write("UPDATE workout_templates SET archived_at = ? WHERE id = ?", [
+    Date.now(),
+    id,
+  ]);
+}
+
+/** Puts an archived template back at the top of the main list. */
+export async function unarchiveTemplate(id: number): Promise<void> {
+  await write(
+    `UPDATE workout_templates
+     SET archived_at = NULL,
+         sort_order = (SELECT COALESCE(MIN(sort_order), 1) - 1
+                       FROM workout_templates WHERE archived_at IS NULL)
+     WHERE id = ?`,
+    [id],
   );
 }
 
@@ -782,10 +835,6 @@ export async function createSession(
   return result.lastInsertRowId;
 }
 
-/** Workouts are auto-ended at this length, and a session's recorded
- *  duration never exceeds it. */
-export const MAX_WORKOUT_SECONDS = 2 * 60 * 60;
-
 /** Exercises a workout got from its template that were skipped: never marked
  *  done, and still just the one set that was filled in at the start. Empty if
  *  nothing was marked done, since then "not done" says nothing about whether an
@@ -840,6 +889,8 @@ export async function completeSession(id: number): Promise<void> {
     // Cap the end time at the max duration so a workout left running in the
     // background doesn't record an inflated duration. The completed_at guard
     // makes this a no-op when another path already ended the session.
+    // (A workout that does hit the maximum is then trimmed to when it really
+    // ended, as far as that's known.)
     const result = await database.runAsync(
       `UPDATE workout_sessions
        SET completed_at = MIN(CAST(strftime('%s', 'now') AS INTEGER), started_at + ?)
@@ -847,6 +898,7 @@ export async function completeSession(id: number): Promise<void> {
       [MAX_WORKOUT_SECONDS, id],
     );
     if (result.changes === 0) return;
+    await database.runAsync(`${TRIM_UNENDED_SESSIONS_SQL} AND id = ?`, [id]);
     const session = await database.getFirstAsync<{
       template_id: number | null;
     }>("SELECT template_id FROM workout_sessions WHERE id = ?", [id]);
@@ -1189,6 +1241,19 @@ export async function getWorkoutCalendarDates(
   );
 }
 
+/** Sets done per day in finished workouts, oldest first (for training load) */
+export async function getDailySets(): Promise<DailySets[]> {
+  const database = await getDatabase();
+  return database.getAllAsync<DailySets>(
+    `SELECT ws.date, COUNT(*) as sets
+     FROM session_sets ss
+     JOIN workout_sessions ws ON ws.id = ss.session_id
+     WHERE ws.completed_at IS NOT NULL AND ss.reps > 0
+     GROUP BY ws.date
+     ORDER BY ws.date ASC`,
+  );
+}
+
 export type SessionDuration = {
   date: string;
   session_name: string;
@@ -1278,6 +1343,44 @@ export async function createTemplateFromSession(
   );
 }
 
+/** A session's exercises in the order they were marked done. Any that weren't
+ *  come after, in the order the workout showed them. */
+async function getFinishedOrder(
+  database: SQLite.SQLiteDatabase,
+  sessionId: number,
+): Promise<number[]> {
+  const exercises = await database.getAllAsync<{
+    exercise_id: number;
+    done_at: number | null;
+  }>(
+    `SELECT exercise_id, MIN(CASE WHEN completed = 1 THEN done_at END) AS done_at
+     FROM session_sets
+     WHERE session_id = ?
+     GROUP BY exercise_id
+     ORDER BY MIN(id) ASC`,
+    [sessionId],
+  );
+  const session = await database.getFirstAsync<{
+    exercise_order: string | null;
+  }>("SELECT exercise_order FROM workout_sessions WHERE id = ?", [sessionId]);
+  const shownOrder = session ? parseExerciseOrder(session) : [];
+  const shownAt = (id: number) => {
+    const index = shownOrder.indexOf(id);
+    return index === -1 ? Infinity : index;
+  };
+  const doneAt = (e: { done_at: number | null }) => e.done_at ?? Infinity;
+
+  // Infinity - Infinity is NaN, so ties are compared rather than subtracted
+  const compare = (a: number, b: number) => (a === b ? 0 : a < b ? -1 : 1);
+  return exercises
+    .sort(
+      (a, b) =>
+        compare(doneAt(a), doneAt(b)) ||
+        compare(shownAt(a.exercise_id), shownAt(b.exercise_id)),
+    )
+    .map((e) => e.exercise_id);
+}
+
 async function copySessionToTemplate(
   database: SQLite.SQLiteDatabase,
   sessionId: number,
@@ -1289,38 +1392,7 @@ async function copySessionToTemplate(
   );
   const templateId = result.lastInsertRowId;
 
-  // Distinct exercises in the session, in order of first appearance
-  const sessionExercises = await database.getAllAsync<{ exercise_id: number }>(
-    `SELECT exercise_id FROM session_sets
-     WHERE session_id = ?
-     GROUP BY exercise_id
-     ORDER BY MIN(id) ASC`,
-    [sessionId],
-  );
-  const sessionExerciseIds = sessionExercises.map((e) => e.exercise_id);
-
-  // Prefer the order of the template this session was started from, so
-  // reordering that happened mid-workout doesn't scramble the saved template.
-  const session = await database.getFirstAsync<{
-    template_id: number | null;
-  }>("SELECT template_id FROM workout_sessions WHERE id = ?", [sessionId]);
-
-  let orderedExerciseIds = sessionExerciseIds;
-  if (session?.template_id) {
-    const originalOrder = await database.getAllAsync<{ exercise_id: number }>(
-      "SELECT exercise_id FROM template_exercises WHERE template_id = ? ORDER BY sort_order ASC",
-      [session.template_id],
-    );
-    const fromTemplate = originalOrder
-      .map((r) => r.exercise_id)
-      .filter((eid) => sessionExerciseIds.includes(eid));
-    // Exercises added mid-workout that weren't in the original template are
-    // appended in the order they were first logged.
-    const extras = sessionExerciseIds.filter(
-      (eid) => !fromTemplate.includes(eid),
-    );
-    orderedExerciseIds = [...fromTemplate, ...extras];
-  }
+  const orderedExerciseIds = await getFinishedOrder(database, sessionId);
 
   for (let i = 0; i < orderedExerciseIds.length; i++) {
     const eid = orderedExerciseIds[i];
@@ -1501,8 +1573,15 @@ export async function importAllData(payload: ExportPayload): Promise<void> {
     // Step 3: Restore templates.
     for (const t of payload.templates) {
       await database.runAsync(
-        `INSERT OR REPLACE INTO workout_templates (id, name, notes, created_at, sort_order) VALUES (?, ?, ?, ?, ?)`,
-        [t.id, t.name, t.notes, t.created_at, t.sort_order ?? 0],
+        `INSERT OR REPLACE INTO workout_templates (id, name, notes, created_at, sort_order, archived_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          t.id,
+          t.name,
+          t.notes,
+          t.created_at,
+          t.sort_order ?? 0,
+          t.archived_at ?? null,
+        ],
       );
     }
 
@@ -1568,5 +1647,8 @@ export async function importAllData(payload: ExportPayload): Promise<void> {
         ],
       );
     }
+
+    // Older backups have workouts that were never trimmed
+    await database.runAsync(TRIM_UNENDED_SESSIONS_SQL);
   });
 }

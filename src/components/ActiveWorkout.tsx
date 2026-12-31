@@ -142,6 +142,7 @@ function WorkoutTimer({ theme }: { theme: (typeof Colors)["light"] }) {
   const {
     selectedSeconds,
     remaining,
+    totalSeconds,
     isRunning,
     setSelectedSeconds,
     startTimer,
@@ -156,14 +157,14 @@ function WorkoutTimer({ theme }: { theme: (typeof Colors)["light"] }) {
         duration: 300,
         easing: Easing.out(Easing.cubic),
       });
-    } else if (isRunning && selectedSeconds > 0) {
-      const elapsed = Math.max(0, Math.min(1, 1 - remaining / selectedSeconds));
+    } else {
+      const elapsed = Math.max(0, Math.min(1, 1 - remaining / totalSeconds));
       sweepAnim.value = withTiming(elapsed, {
         duration: 600,
         easing: Easing.linear,
       });
     }
-  }, [remaining, isRunning, selectedSeconds, sweepAnim]);
+  }, [remaining, isRunning, totalSeconds, sweepAnim]);
 
   const animatedArcProps = useAnimatedProps(() => ({
     strokeDashoffset: MINI_CIRC * sweepAnim.value,
@@ -175,11 +176,6 @@ function WorkoutTimer({ theme }: { theme: (typeof Colors)["light"] }) {
     } else if (selectedSeconds > 0) {
       startTimer();
     }
-  }
-
-  function pickPreset(secs: number) {
-    if (isRunning) stopTimer();
-    setSelectedSeconds(secs);
   }
 
   const ringColor = isRunning ? Colors.accent : theme.border;
@@ -215,8 +211,11 @@ function WorkoutTimer({ theme }: { theme: (typeof Colors)["light"] }) {
           {MINI_PRESETS.map((p) => (
             <TouchableOpacity
               key={p.seconds}
-              onPress={() => pickPreset(p.seconds)}
+              onPress={() => setSelectedSeconds(p.seconds)}
+              // They sit next to the ring, and a stray tap used to cancel the rest
+              disabled={isRunning}
               style={{
+                opacity: isRunning ? 0.5 : 1,
                 paddingHorizontal: 10,
                 paddingVertical: 5,
                 borderRadius: 16,
@@ -1106,6 +1105,7 @@ export default function ActiveWorkoutScreen({
                   placeholderTextColor={theme.textMuted}
                   value={pickerSearch}
                   onChangeText={setPickerSearch}
+                  autoFocus
                   autoCorrect={false}
                   autoCapitalize="none"
                 />
@@ -1211,6 +1211,8 @@ export default function ActiveWorkoutScreen({
               <FlatList
                 data={filteredPicker}
                 keyExtractor={(e) => String(e.id)}
+                keyboardDismissMode="on-drag"
+                automaticallyAdjustKeyboardInsets
                 keyboardShouldPersistTaps="handled"
                 contentContainerStyle={{ padding: 12, paddingBottom: 40 }}
                 renderItem={({ item }) => (
